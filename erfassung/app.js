@@ -256,6 +256,8 @@ function renderErfassen() {
         <dd>Die Nennweite ist Pflicht, solange sie in der Hauptapp noch fehlt.</dd>
         <dt>Wann werden die Daten gesendet?</dt>
         <dd>Beim Speichern und bei „Jetzt abgleichen“ auf der Startseite, sobald Netz da ist. Ohne Netz wird später gesendet.</dd>
+        <dt>Wie mache ich ein Foto zur Lage?</dt>
+        <dd>Bei „Foto zur Lage“ auf „Foto aufnehmen“ tippen und den Hydranten mit Umgebung fotografieren. Das Foto wird mit „Speichern“ gesendet und erscheint später als Lagebild in der Hauptapp.</dd>
         <dt>Wie korrigiere ich einen Eintrag?</dt>
         <dd>Hydranten erneut öffnen, neue Werte eintragen und speichern.</dd>
       </dl>
@@ -283,6 +285,16 @@ function renderErfassen() {
       <input type="text" id="e-lng" readonly tabindex="-1" value="${c.lng ?? ""}" placeholder="Länge" aria-label="Längengrad" />
     </div>
     <p class="note pos-info" id="e-pos-info">${c.zeit && Number.isFinite(c.acc) ? `Übernommen ${fmtZeit(c.zeit)}, Genauigkeit ±${Math.round(c.acc)} m.` : (c.zeit ? `Per Pin gesetzt ${fmtZeit(c.zeit)}.` : "")}</p>
+
+    <div class="card">
+      <h3>Foto zur Lage</h3>
+      ${fotoUrlFuer(c.foto) ? `<img src="${fotoUrlFuer(c.foto)}" alt="Foto zur Lage" class="lage-foto" />` : `<p class="note">Noch kein Foto. Es erscheint später als Lagebild beim Hydranten in der Hauptapp.</p>`}
+      <div class="row">
+        <button class="btn" id="btn-foto">📷 ${c.foto ? "Neu aufnehmen" : "Foto aufnehmen"}</button>
+        ${c.foto ? `<button class="btn btn-danger" id="btn-foto-weg">Entfernen</button>` : ""}
+      </div>
+      <input type="file" id="foto-file" accept="image/*" capture="environment" class="hidden" />
+    </div>
 
     <button class="btn btn-primary" id="btn-speichern" ${nwPflicht(c) && !c.nennweite ? "disabled" : ""}>Speichern</button>
     ${c.gespeichert && !c.gesendet ? `<button class="btn btn-danger" id="btn-verwerfen">Erfassung verwerfen</button>` : ""}
@@ -312,9 +324,50 @@ function bindView() {
     $("btn-speichern").onclick = speichern;
     const v = $("btn-verwerfen"); if (v) v.onclick = verwerfen;
     // Eingaben sofort merken, damit sie ein Neuzeichnen (z.B. beim Start der Messung) überstehen
+    $("btn-foto").onclick = () => $("foto-file").click();
+    $("foto-file").onchange = async (e) => {
+      const f = e.target.files[0]; e.target.value = "";
+      if (!f) return;
+      try {
+        const blob = await bildKomprimieren(f);
+        state.cur.foto = blob; state.cur.fotoId = crypto.randomUUID(); state.cur.fotoPfad = null; state.cur.fotoNeu = true;
+        render();
+      } catch (err) { console.error(err); showToast("Foto konnte nicht verarbeitet werden"); }
+    };
+    const bfw = $("btn-foto-weg");
+    if (bfw) bfw.onclick = () => { state.cur.foto = null; state.cur.fotoId = null; state.cur.fotoPfad = null; state.cur.fotoNeu = true; render(); };
     $("e-nw").oninput = () => { state.cur.nennweite = nennweiteNorm($("e-nw").value); pruefeNw(); };
     baueKarte();
   }
+}
+
+/* ---------- Foto zur Lage ---------- */
+let fotoUrlBlob = null, fotoUrlWert = null;
+function fotoUrlFuer(blob) {
+  if (!(blob instanceof Blob)) return null;
+  if (fotoUrlBlob !== blob) {
+    if (fotoUrlWert) URL.revokeObjectURL(fotoUrlWert);
+    fotoUrlBlob = blob; fotoUrlWert = URL.createObjectURL(blob);
+  }
+  return fotoUrlWert;
+}
+// Verkleinert das Foto (längste Seite 1280 px, JPEG), damit es auch mit schwachem Netz schnell hochgeladen wird
+async function bildKomprimieren(datei) {
+  const MAX = 1280;
+  let bild;
+  try { bild = await createImageBitmap(datei, { imageOrientation: "from-image" }); }
+  catch (e) {
+    bild = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = URL.createObjectURL(datei); });
+  }
+  const w0 = bild.width, h0 = bild.height;
+  const f = Math.min(1, MAX / Math.max(w0, h0));
+  const c = document.createElement("canvas");
+  c.width = Math.round(w0 * f); c.height = Math.round(h0 * f);
+  c.getContext("2d").drawImage(bild, 0, 0, c.width, c.height);
+  if (bild.close) bild.close();
+  const blob = await new Promise((res) => c.toBlob(res, "image/jpeg", 0.72));
+  if (!blob) throw new Error("Bild konnte nicht umgewandelt werden");
+  return blob;
 }
 
 /* Nennweite ist Pflicht, außer sie steht in der Hauptapp schon */
@@ -339,6 +392,7 @@ function oeffne(key) {
     vorhandenPos: hatPos(h), vorhandenLat: h.lat, vorhandenLng: h.lng, vorhandenNw: h.nennweite || "",
     lat: n ? n.lat : null, lng: n ? n.lng : null, acc: n ? n.acc : null, zeit: n ? n.zeit : null,
     nennweite: n ? n.nennweite : "", gespeichert: !!n, gesendet: !!(n && n.gesendet),
+    foto: n && n.foto instanceof Blob ? n.foto : null, fotoId: n ? n.fotoId || null : null, fotoPfad: n ? n.fotoPfad || null : null, fotoNeu: false,
   };
   state.view = "erfassen"; render();
 }
@@ -481,11 +535,12 @@ async function speichern() {
   if ((latRaw.trim() !== "" || lngRaw.trim() !== "") && (lat === null || lng === null)) { showToast("Breiten- und Längengrad müssen beide gültige Zahlen sein"); return; }
   if (lat !== null && (lat < -90 || lat > 90 || lng < -180 || lng > 180)) { showToast("Koordinaten außerhalb des gültigen Bereichs"); return; }
   if (nwPflicht(c) && !nw) { showToast("Bitte die Nennweite eintragen"); return; }
-  if (lat === null && !nw) { showToast("Bitte Position oder Nennweite erfassen"); return; }
+  if (lat === null && !nw && !c.foto) { showToast("Bitte Position, Nennweite oder Foto erfassen"); return; }
   const eintrag = {
     key: c.key, name: c.name, nrNeu: c.nrNeu || "", nrAlt: c.nrAlt || "", einheit: c.einheit || "", bezirk: c.bezirk || "",
     nennweite: nw, lat, lng, acc: lat !== null && Number.isFinite(c.acc) ? c.acc : null, zeit: lat !== null ? (c.zeit || new Date().toISOString()) : null,
     neu: !!c.neu, geaendert: new Date().toISOString(), exportiert: null, gesendet: null, helfer: state.meta.helfer || "",
+    foto: c.foto || null, fotoId: c.foto ? c.fotoId || crypto.randomUUID() : null, fotoPfad: c.foto ? c.fotoPfad || null : null,
   };
   await idbPut("nachtrag", eintrag);
   state.nachtrag.set(c.key, eintrag);
@@ -641,10 +696,17 @@ async function syncen(meldung) {
     if (!ses.session) { await setMeta("angemeldet", false); state.sync.laeuft = false; render(); showToast("Bitte neu anmelden"); return; }
     for (const e of [...state.nachtrag.values()]) {
       if (e.gesendet && e.geaendert <= e.gesendet) continue;
+      let fotoPfad = e.foto instanceof Blob ? e.fotoPfad || null : null;
+      if (e.foto instanceof Blob && !fotoPfad) {
+        const pfad = `nachtrag/${e.fotoId || (e.fotoId = crypto.randomUUID())}.jpg`;
+        const { error: fe } = await mitZeitlimit(state.sb.storage.from("hydranten-fotos").upload(pfad, e.foto, { contentType: "image/jpeg", upsert: false }), 60000);
+        if (fe && !/exist|duplicate|409/i.test(String(fe.message || "") + String(fe.statusCode || ""))) throw fe;
+        fotoPfad = pfad; e.fotoPfad = pfad;
+      }
       const zeile = {
         helfer: e.helfer || state.meta.helfer || "?", key: e.key, name: e.name, nr_neu: e.nrNeu || "", nr_alt: e.nrAlt || "",
         einheit: e.einheit || "", bezirk: e.bezirk || "", nennweite: e.nennweite || "", lat: e.lat, lng: e.lng,
-        genauigkeit_m: e.acc ?? null, erfasst_am: e.zeit || e.geaendert, neu: !!e.neu,
+        genauigkeit_m: e.acc ?? null, erfasst_am: e.zeit || e.geaendert, neu: !!e.neu, lage_foto_pfad: fotoPfad,
       };
       const { error } = await mitZeitlimit(state.sb.from("nachtrag").upsert(zeile, { onConflict: "key,helfer" }));
       if (error && error.code !== "42501") throw error;

@@ -3459,10 +3459,11 @@ function verarbeiteNachtrag(items, opts = {}) {
   const gruppen = new Map();
   for (const it of items) {
     const k = nachtragSchluessel(it);
-    const g = gruppen.get(k) || { name: it.name, nrNeu: it.nrNeu, nrAlt: it.nrAlt, lat: null, lng: null, acc: Infinity, nw: "", nwZeit: "", ids: [] };
+    const g = gruppen.get(k) || { name: it.name, nrNeu: it.nrNeu, nrAlt: it.nrAlt, lat: null, lng: null, acc: Infinity, nw: "", nwZeit: "", ids: [], fotoPfad: null, fotoZeit: "" };
     const lateral = it.lat !== null && it.lng !== null && Math.abs(it.lat) <= 90 && Math.abs(it.lng) <= 180;
     if (lateral && (g.lat === null || (it.acc ?? 1e9) < g.acc)) { g.lat = it.lat; g.lng = it.lng; g.acc = it.acc ?? 1e9; }
     if (it.nw && String(it.zeit || "") >= g.nwZeit) { g.nw = it.nw; g.nwZeit = String(it.zeit || ""); }
+    if (it.fotoPfad && String(it.zeit || "") >= g.fotoZeit) { g.fotoPfad = it.fotoPfad; g.fotoZeit = String(it.zeit || ""); }
     g.ids.push(...(it.ids || []));
     gruppen.set(k, g);
   }
@@ -3470,6 +3471,8 @@ function verarbeiteNachtrag(items, opts = {}) {
   state.hydranten.forEach((h) => { const k = nachtragSchluessel(h); if (!bestand.has(k)) bestand.set(k, h); });
   const ergaenzt = new Map(), abweich = new Map(), keinTreffer = [], ohneAenderung = [];
   const idsVon = new Map(); // hydrant.id -> ids der Nachtrag-Zeilen
+  const fotoZiele = new Map(); // hydrant.id -> Pfad des neuen Lagebilds (nur wenn noch keines vorhanden ist)
+  let fotoVorhanden = 0;
   for (const g of gruppen.values()) {
     const ziel = bestand.get(nachtragSchluessel(g));
     if (!ziel) { keinTreffer.push(g); continue; }
@@ -3483,14 +3486,18 @@ function verarbeiteNachtrag(items, opts = {}) {
       if (!ziel.durchfluss) sofort.durchfluss = g.nw;
       else if (ziel.durchfluss !== g.nw) spaeter.durchfluss = g.nw;
     }
+    if (g.fotoPfad) {
+      if (ziel.lageFoto instanceof Blob || ziel.lageFotoPfad) fotoVorhanden++;
+      else fotoZiele.set(ziel.id, g.fotoPfad);
+    }
     if (Object.keys(sofort).length) ergaenzt.set(ziel.id, { ...ziel, ...sofort });
     if (Object.keys(spaeter).length) abweich.set(ziel.id, spaeter);
-    if (!Object.keys(sofort).length && !Object.keys(spaeter).length) ohneAenderung.push(ziel.id);
+    if (!Object.keys(sofort).length && !Object.keys(spaeter).length && !fotoZiele.has(ziel.id)) ohneAenderung.push(ziel.id);
   }
   if (gruppen.size === 0) { showToast("Keine gültigen Einträge gefunden"); return; }
   const nameVon = (id) => (state.hydranten.find((h) => h.id === id) || {}).name || "";
   const unbekannt = keinTreffer.length ? ` Nicht gefunden (bleiben offen): ${keinTreffer.slice(0, 3).map((g) => g.name).join(", ")}${keinTreffer.length > 3 ? " …" : ""}.` : "";
-  const frage = `Nachtrag einlesen? ${ergaenzt.size} Hydranten werden ergänzt (nur leere Felder), ${abweich.size} haben abweichende Werte (zweite Rückfrage), ${ohneAenderung.length} sind schon gleich, ${keinTreffer.length} nicht gefunden.${unbekannt}`;
+  const frage = `Nachtrag einlesen? ${ergaenzt.size} Hydranten werden ergänzt (nur leere Felder), ${abweich.size} haben abweichende Werte (zweite Rückfrage), ${ohneAenderung.length} sind schon gleich, ${keinTreffer.length} nicht gefunden.${fotoZiele.size ? ` ${fotoZiele.size} Lagebilder werden übernommen${fotoVorhanden ? ` (bei ${fotoVorhanden} ist schon eines vorhanden und bleibt)` : ""}.` : (fotoVorhanden ? ` Bei ${fotoVorhanden} Hydranten ist schon ein Lagebild vorhanden, es bleibt erhalten.` : "")}${unbekannt}`;
   const anwenden = async (liste) => {
     const ts = liste.map((u) => ({ ...u, geaendertVon: state.session, _dirty: true, _v: (u._v || 0) + 1 }));
     if (!ts.length) return;
@@ -3502,8 +3509,17 @@ function verarbeiteNachtrag(items, opts = {}) {
   };
   const idsFuer = (hids) => hids.flatMap((id) => idsVon.get(id) || []);
   zeigeJaNeinDialog(frage, async () => {
+    let fotoFehler = 0;
+    for (const [id, pfad] of fotoZiele) {
+      try {
+        const { data, error } = await sb.storage.from(FOTO_BUCKET).download(pfad);
+        if (error || !data) throw error || new Error("leer");
+        const basis = ergaenzt.get(id) || { ...state.hydranten.find((h) => h.id === id) };
+        ergaenzt.set(id, { ...basis, lageFoto: data, _lageFotoGeaendert: true });
+      } catch (e) { console.error(e); fotoFehler++; }
+    }
     await anwenden([...ergaenzt.values()]);
-    showToast(`Nachtrag: ${ergaenzt.size} ergänzt`);
+    showToast(`Nachtrag: ${ergaenzt.size} ergänzt${fotoZiele.size ? `, ${fotoZiele.size - fotoFehler} Lagebilder` : ""}${fotoFehler ? `, ${fotoFehler} Lagebilder nicht ladbar` : ""}`);
     const fertig = [...ergaenzt.keys()].filter((id) => !abweich.has(id)).concat(ohneAenderung);
     if (opts.nachher) await opts.nachher({ uebernommen: idsFuer(fertig), verworfen: [] });
     if (abweich.size > 0) {
@@ -3631,7 +3647,7 @@ async function holeHelferNachtrag() {
   if (!data.length) { showToast("Keine offenen Nachträge von Helfern"); return; }
   const items = data.map((r) => ({
     name: r.name, nrNeu: r.nr_neu, nrAlt: r.nr_alt, lat: r.lat, lng: r.lng, nw: r.nennweite,
-    acc: r.genauigkeit_m, zeit: r.erfasst_am, ids: [r.id],
+    acc: r.genauigkeit_m, zeit: r.erfasst_am, ids: [r.id], fotoPfad: r.lage_foto_pfad || null,
   }));
   const markieren = async (ids, status) => {
     if (!ids.length) return;
