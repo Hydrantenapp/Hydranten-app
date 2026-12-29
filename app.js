@@ -359,6 +359,7 @@ const state = {
   losJahr: new Date().getFullYear(),
   losBildT: 0,
   zustandFilter: "alle",
+  pruefhinweise: {}, // { <hydrant.id>: { felder, quelle, seit } } - nur beim App-Admin gefüllt
   bezirkFilter: "alle",
   userLoc: null,
   editingId: undefined, // undefined = kein Formular, null = neu, id = bearbeiten
@@ -421,6 +422,58 @@ async function deleteHydrant(id, ohneSync) {
     await setSettingLokal("_loeschQueue", q);
   }
   if (!ohneSync) syncAlles();
+}
+
+/* ---------- Prüfhinweise: nachträglich ergänzte Werte, die der App-Admin noch kontrollieren will ----------
+   Liegen in einer eigenen Tabelle (nur für den App-Admin lesbar), nicht am Hydranten selbst. Einheiten sehen
+   davon nichts, und Zustand/Kontrolle des Hydranten bleiben unberührt. */
+const PRUEF_CACHE_KEY = "_pruefhinweise";
+function istAppAdmin() { return state.session === "App-Admin"; }
+function pruefHinweis(h) { return istAppAdmin() && h ? state.pruefhinweise[h.id] || null : null; }
+function pruefAnzahl() { return istAppAdmin() ? state.hydranten.filter((h) => state.pruefhinweise[h.id]).length : 0; }
+
+// Holt die offenen Hinweise vom Server. Fehlt die Verbindung (oder die Tabelle), bleibt der letzte Stand stehen.
+async function ladePruefhinweise() {
+  if (!istAppAdmin() || !sb || !navigator.onLine) return;
+  let zeilen;
+  try { zeilen = await holeAlleZeilen("pruefhinweise", "hydrant_id, felder, quelle, erstellt_am", "hydrant_id", (q) => q.is("geprueft_am", null)); }
+  catch (e) { console.warn("Prüfhinweise nicht geladen", e); return; }
+  if (!istAppAdmin()) return;
+  const neu = {};
+  zeilen.forEach((z) => { neu[z.hydrant_id] = { felder: z.felder || [], quelle: z.quelle || "", seit: z.erstellt_am }; });
+  const geaendert = JSON.stringify(neu) !== JSON.stringify(state.pruefhinweise);
+  state.pruefhinweise = neu;
+  await setSettingLokal(PRUEF_CACHE_KEY, neu);
+  if (geaendert && renderNachSyncErlaubt()) render();
+}
+
+// eintraege: Map hydrant.id -> { felder: ["Position", "Nennweite"], quelle }. Liefert false, wenn nicht alles gespeichert wurde.
+async function schreibePruefhinweise(eintraege) {
+  if (!eintraege.size) return true;
+  if (!istAppAdmin() || !sb || !navigator.onLine) { showToast("Nicht eingelesen: für die Prüf-Markierung ist eine Internetverbindung nötig"); return false; }
+  const jetzt = new Date().toISOString();
+  const zeilen = [...eintraege].map(([id, e]) => ({
+    hydrant_id: id, felder: [...new Set([...((state.pruefhinweise[id] || {}).felder || []), ...e.felder])],
+    quelle: e.quelle, erstellt_am: jetzt, geprueft_am: null,
+  }));
+  for (let i = 0; i < zeilen.length; i += 200) {
+    const { error } = await sb.from("pruefhinweise").upsert(zeilen.slice(i, i + 200));
+    if (error) { console.error(error); showToast("Nicht eingelesen: Prüf-Markierung konnte nicht gespeichert werden"); return false; }
+  }
+  zeilen.forEach((z) => { state.pruefhinweise[z.hydrant_id] = { felder: z.felder, quelle: z.quelle, seit: jetzt }; });
+  await setSettingLokal(PRUEF_CACHE_KEY, state.pruefhinweise);
+  return true;
+}
+
+async function markiereAlsGeprueft(id) {
+  if (!istAppAdmin()) return;
+  if (!sb || !navigator.onLine) { showToast("Dafür ist eine Internetverbindung nötig"); return; }
+  const { data, error } = await sb.from("pruefhinweise").update({ geprueft_am: new Date().toISOString() }).eq("hydrant_id", id).select("hydrant_id");
+  if (error || !data || !data.length) { console.error(error); showToast("Konnte nicht als geprüft gespeichert werden"); return; }
+  delete state.pruefhinweise[id];
+  await setSettingLokal(PRUEF_CACHE_KEY, state.pruefhinweise);
+  showToast("Als geprüft gespeichert");
+  render();
 }
 
 /* ---------- Server-Synchronisierung (Supabase) ---------- */
@@ -709,6 +762,7 @@ async function syncAlles() {
       await pushAlles();
       const { fotoQueue, aenderungen } = await pullAlles();
       if (aenderungen && renderNachSyncErlaubt() && state.session) render();
+      await ladePruefhinweise();
       try { await syncArchiv(); } catch (e) { console.warn("Archiv-Abgleich fehlgeschlagen", e); }
       const n = await ladeFotos(fotoQueue);
       if (n > 0 && renderNachSyncErlaubt() && state.session) render();
@@ -854,7 +908,8 @@ function filteredList(ohneBezirk) {
   const q = state.search.trim().toLowerCase();
   let list = state.hydranten;
   if (q) list = list.filter((h) => passtZurSuche(h, q));
-  if (state.zustandFilter !== "alle") list = list.filter((h) => h.zustand === state.zustandFilter || (state.zustandFilter === "defekt" && hatMangelBeiOk(h)));
+  if (state.zustandFilter === "pruefen") list = list.filter((h) => pruefHinweis(h));
+  else if (state.zustandFilter !== "alle") list = list.filter((h) => h.zustand === state.zustandFilter || (state.zustandFilter === "defekt" && hatMangelBeiOk(h)));
   if (!ohneBezirk && state.bezirkFilter !== "alle") list = list.filter((h) => (h.bezirk || "") === state.bezirkFilter);
   return withDistance(list);
 }
@@ -1082,6 +1137,7 @@ function hydrantRowHTML(h, opts) {
       ${h.dist != null ? `<span class="dist">${fmtDist(h.dist)}</span>` : ""}
       <span class="pill" style="color:${pillFarbe.color};background:${pillFarbe.bg};">${esc(pillLabel)}</span>
       ${mangelOk ? mangelPillHTML() : ""}
+      ${pruefHinweis(h) ? `<span class="pill pill-pruefen">Zu prüfen</span>` : ""}
     </div>
   </button>`;
 }
@@ -1317,6 +1373,8 @@ function filterChipsHTML() {
     { value: "ok", label: "In Ordnung" },
     { value: "defekt", label: "Defekt" },
   ];
+  const offen = pruefAnzahl();
+  if (offen > 0 || (istAppAdmin() && state.zustandFilter === "pruefen")) options.push({ value: "pruefen", label: `Zu prüfen (${offen})` });
   return `
     <div class="filter-chips">
       ${options.map((o) => `<button class="chip chip-${o.value} filter-chip" data-filter="${o.value}" data-active="${state.zustandFilter === o.value}">${o.label}</button>`).join("")}
@@ -1677,8 +1735,16 @@ function renderDetail(h) {
   if (detailLageFotoUrl) { URL.revokeObjectURL(detailLageFotoUrl); detailLageFotoUrl = null; }
   if (h.lageFoto instanceof Blob) detailLageFotoUrl = URL.createObjectURL(h.lageFoto);
 
+  const hinweis = pruefHinweis(h);
   return `
     <button class="back-link" id="btn-back">‹ Zurück</button>
+    ${hinweis ? `
+    <div class="pruef-box">
+      <div class="pruef-titel">Ergänzt – bitte prüfen</div>
+      <p>${hinweis.felder.map((f) => f === "Nennweite" ? `Nennweite: ${esc(h.durchfluss || "–")}` : esc(f)).join(" · ")}</p>
+      <p class="pruef-quelle">${hinweis.quelle ? `Quelle: ${esc(hinweis.quelle)} · ` : ""}ergänzt am ${new Date(hinweis.seit).toLocaleDateString("de-DE")}</p>
+      <button type="button" id="btn-geprueft" class="btn btn-outline btn-full">Geprüft</button>
+    </div>` : ""}
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;">
         <div>
@@ -2634,6 +2700,8 @@ function attachHandlers() {
       document.getElementById("content").innerHTML = renderForm(h);
       setupFormHandlers();
     });
+    const geprueft = document.getElementById("btn-geprueft");
+    if (geprueft) geprueft.addEventListener("click", () => { geprueft.disabled = true; markiereAlsGeprueft(state.selectedId).finally(() => { geprueft.disabled = false; }); });
     const del = document.getElementById("btn-delete");
     if (del) del.addEventListener("click", () => {
       if (!canDeleteHydrant(state.session)) { showToast("Löschen ist nur für App-Admin möglich"); return; }
@@ -3270,6 +3338,7 @@ function exportHydrantenAlsExcel(hydrantenListe, dateiname, historieMap) {
     Lage: h.lage, Zustand: zustandLabel(h.zustand), Status: statusLabel(h), BedingtDefekt: (hatMangelBeiOk(h) || statusLabel(h) === "Bedingt defekt") ? "Ja" : "Nein", Besonderheiten: h.besonderheiten, LetzteKontrolle: h.letzteKontrolle, GeaendertVon: h.geaendertVon,
     Foto: h.foto instanceof Blob ? "Ja" : "Nein",
     LageFoto: h.lageFoto instanceof Blob ? "Ja" : "Nein",
+    ...(istAppAdmin() ? { ZuPruefen: (pruefHinweis(h) || { felder: [] }).felder.join(", ") } : {}),
   }));
 
   const historieRows = [];
@@ -3459,10 +3528,10 @@ function verarbeiteNachtrag(items, opts = {}) {
   const gruppen = new Map();
   for (const it of items) {
     const k = nachtragSchluessel(it);
-    const g = gruppen.get(k) || { name: it.name, nrNeu: it.nrNeu, nrAlt: it.nrAlt, lat: null, lng: null, acc: Infinity, nw: "", nwZeit: "", ids: [], fotoPfad: null, fotoZeit: "" };
+    const g = gruppen.get(k) || { name: it.name, nrNeu: it.nrNeu, nrAlt: it.nrAlt, lat: null, lng: null, acc: Infinity, nw: "", nwZeit: "", ids: [], fotoPfad: null, fotoZeit: "", quPos: "", quNw: "" };
     const lateral = it.lat !== null && it.lng !== null && Math.abs(it.lat) <= 90 && Math.abs(it.lng) <= 180;
-    if (lateral && (g.lat === null || (it.acc ?? 1e9) < g.acc)) { g.lat = it.lat; g.lng = it.lng; g.acc = it.acc ?? 1e9; }
-    if (it.nw && String(it.zeit || "") >= g.nwZeit) { g.nw = it.nw; g.nwZeit = String(it.zeit || ""); }
+    if (lateral && (g.lat === null || (it.acc ?? 1e9) < g.acc)) { g.lat = it.lat; g.lng = it.lng; g.acc = it.acc ?? 1e9; g.quPos = it.pruefQuelle || ""; }
+    if (it.nw && String(it.zeit || "") >= g.nwZeit) { g.nw = it.nw; g.nwZeit = String(it.zeit || ""); g.quNw = it.pruefQuelle || ""; }
     if (it.fotoPfad && String(it.zeit || "") >= g.fotoZeit) { g.fotoPfad = it.fotoPfad; g.fotoZeit = String(it.zeit || ""); }
     g.ids.push(...(it.ids || []));
     gruppen.set(k, g);
@@ -3473,6 +3542,14 @@ function verarbeiteNachtrag(items, opts = {}) {
   const idsVon = new Map(); // hydrant.id -> ids der Nachtrag-Zeilen
   const fotoZiele = new Map(); // hydrant.id -> Pfad des neuen Lagebilds (nur wenn noch keines vorhanden ist)
   let fotoVorhanden = 0;
+  // Werte aus einer Datei mit Spalte "ZuPruefenQuelle" bekommen beim Übernehmen einen Prüfhinweis für den App-Admin
+  const pruefSofort = new Map(), pruefSpaeter = new Map();
+  const hinweisAus = (felder, g) => {
+    const namen = [], quellen = new Set();
+    if (felder.lat !== undefined && g.quPos) { namen.push("Position"); quellen.add(g.quPos); }
+    if (felder.durchfluss !== undefined && g.quNw) { namen.push("Nennweite"); quellen.add(g.quNw); }
+    return namen.length ? { felder: namen, quelle: [...quellen].join(", ") } : null;
+  };
   for (const g of gruppen.values()) {
     const ziel = bestand.get(nachtragSchluessel(g));
     if (!ziel) { keinTreffer.push(g); continue; }
@@ -3490,6 +3567,9 @@ function verarbeiteNachtrag(items, opts = {}) {
       if (ziel.lageFoto instanceof Blob || ziel.lageFotoPfad) fotoVorhanden++;
       else fotoZiele.set(ziel.id, g.fotoPfad);
     }
+    const hSofort = hinweisAus(sofort, g), hSpaeter = hinweisAus(spaeter, g);
+    if (hSofort) pruefSofort.set(ziel.id, hSofort);
+    if (hSpaeter) pruefSpaeter.set(ziel.id, hSpaeter);
     if (Object.keys(sofort).length) ergaenzt.set(ziel.id, { ...ziel, ...sofort });
     if (Object.keys(spaeter).length) abweich.set(ziel.id, spaeter);
     if (!Object.keys(sofort).length && !Object.keys(spaeter).length && !fotoZiele.has(ziel.id)) ohneAenderung.push(ziel.id);
@@ -3497,7 +3577,7 @@ function verarbeiteNachtrag(items, opts = {}) {
   if (gruppen.size === 0) { showToast("Keine gültigen Einträge gefunden"); return; }
   const nameVon = (id) => (state.hydranten.find((h) => h.id === id) || {}).name || "";
   const unbekannt = keinTreffer.length ? ` Nicht gefunden (bleiben offen): ${keinTreffer.slice(0, 3).map((g) => g.name).join(", ")}${keinTreffer.length > 3 ? " …" : ""}.` : "";
-  const frage = `Nachtrag einlesen? ${ergaenzt.size} Hydranten werden ergänzt (nur leere Felder), ${abweich.size} haben abweichende Werte (zweite Rückfrage), ${ohneAenderung.length} sind schon gleich, ${keinTreffer.length} nicht gefunden.${fotoZiele.size ? ` ${fotoZiele.size} Lagebilder werden übernommen${fotoVorhanden ? ` (bei ${fotoVorhanden} ist schon eines vorhanden und bleibt)` : ""}.` : (fotoVorhanden ? ` Bei ${fotoVorhanden} Hydranten ist schon ein Lagebild vorhanden, es bleibt erhalten.` : "")}${unbekannt}`;
+  const frage = `Nachtrag einlesen? ${ergaenzt.size} Hydranten werden ergänzt (nur leere Felder), ${abweich.size} haben abweichende Werte (zweite Rückfrage), ${ohneAenderung.length} sind schon gleich, ${keinTreffer.length} nicht gefunden.${fotoZiele.size ? ` ${fotoZiele.size} Lagebilder werden übernommen${fotoVorhanden ? ` (bei ${fotoVorhanden} ist schon eines vorhanden und bleibt)` : ""}.` : (fotoVorhanden ? ` Bei ${fotoVorhanden} Hydranten ist schon ein Lagebild vorhanden, es bleibt erhalten.` : "")}${unbekannt}${pruefSofort.size ? ` ${pruefSofort.size} werden als „Zu prüfen“ markiert.` : ""}`;
   const anwenden = async (liste) => {
     const ts = liste.map((u) => ({ ...u, geaendertVon: state.session, _dirty: true, _v: (u._v || 0) + 1 }));
     if (!ts.length) return;
@@ -3509,6 +3589,7 @@ function verarbeiteNachtrag(items, opts = {}) {
   };
   const idsFuer = (hids) => hids.flatMap((id) => idsVon.get(id) || []);
   zeigeJaNeinDialog(frage, async () => {
+    if (!(await schreibePruefhinweise(pruefSofort))) return; // erst markieren, dann übernehmen: kein ergänzter Wert ohne Hinweis
     let fotoFehler = 0;
     for (const [id, pfad] of fotoZiele) {
       try {
@@ -3524,6 +3605,7 @@ function verarbeiteNachtrag(items, opts = {}) {
     if (opts.nachher) await opts.nachher({ uebernommen: idsFuer(fertig), verworfen: [] });
     if (abweich.size > 0) {
       zeigeJaNeinDialog(`${abweich.size} Hydranten haben bereits andere Werte (z. B. ${[...abweich.keys()].slice(0, 2).map(nameVon).join(", ")}). Mit den Werten aus dem Nachtrag überschreiben? (Nein = bestehende behalten)`, async () => {
+        if (!(await schreibePruefhinweise(pruefSpaeter))) return;
         const liste = [...abweich.entries()].map(([id, felder]) => ({ ...state.hydranten.find((h) => h.id === id), ...felder }));
         await anwenden(liste);
         showToast(`${liste.length} Hydranten überschrieben`);
@@ -3548,6 +3630,7 @@ function handleNachtragFile(e) {
         name: String(r.Name ?? "").trim(), nrNeu: String(r.HydrantennummerNeu ?? "").trim(), nrAlt: String(r.HydrantennummerAlt ?? "").trim(),
         lat: nachtragZahl(r.Breitengrad), lng: nachtragZahl(r.Laengengrad), nw: nachtragNennweite(r.Nennweite),
         acc: nachtragZahl(r.Genauigkeit_m), zeit: String(r.Erfasst_am ?? ""), ids: [],
+        pruefQuelle: String(r.ZuPruefenQuelle ?? "").trim(),
       })).filter((it) => it.name);
       verarbeiteNachtrag(items);
     } catch (err) {
@@ -4207,6 +4290,7 @@ async function handleLogin() {
     }
     try { localStorage.setItem(ROLLE_CACHE_KEY, rolle); } catch (e) {}
     state.session = rolle;
+    if (istAppAdmin()) state.pruefhinweise = await getSetting(PRUEF_CACHE_KEY, {});
     showApp();
     syncAlles();
   } catch (e) {
@@ -4233,6 +4317,7 @@ async function stelleSitzungWiederHer() {
       } catch (e) { return; }
     }
     if (rolle) state.session = rolle;
+    if (istAppAdmin()) state.pruefhinweise = await getSetting(PRUEF_CACHE_KEY, {});
   } catch (e) {}
 }
 
@@ -4256,6 +4341,8 @@ async function handleLogout() {
   if (sb) sb.auth.signOut().catch(() => {});
   try { localStorage.removeItem(ROLLE_CACHE_KEY); } catch (e) {}
   state.session = null;
+  state.pruefhinweise = {};
+  setSettingLokal(PRUEF_CACHE_KEY, {}).catch(() => {});
   state.tab = "karte";
   state.selectedId = null;
   // Einsatzleitungs-Pin (automatischer Standort) sowie die Einsatzplanung (manueller Pin +

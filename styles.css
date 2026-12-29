@@ -273,6 +273,14 @@ body {
 .chip[data-active="true"].chip-alle { background: var(--brand); border-color: var(--brand); color: white; }
 .chip[data-active="true"].chip-ok { background: var(--ok-bg); border-color: var(--ok-c); color: var(--ok-c); }
 .chip[data-active="true"].chip-defekt { background: var(--bad-bg); border-color: var(--bad-c); color: var(--bad-c); }
+.chip-pruefen { border-color: #F0C36D; color: #8A5A00; }
+.chip[data-active="true"].chip-pruefen { background: #FFF4D6; border-color: #8A5A00; color: #8A5A00; }
+.pill-pruefen { color: #8A5A00; background: #FFF4D6; }
+.pruef-box { background: #FFF4D6; border: 1px solid #F0C36D; border-radius: 14px; padding: 14px; margin-bottom: 12px; color: #5C3D00; }
+.pruef-box .pruef-titel { font-weight: 600; font-size: 15px; }
+.pruef-box p { margin: 4px 0 0; font-size: 14px; }
+.pruef-box .pruef-quelle { font-size: 12.5px; }
+.pruef-box .btn { margin-top: 12px; }
 
 .field { display: block; margin-bottom: 14px; }
 .field .lbl { font-size: 12px; font-weight: 500; color: #6b7280; display: block; margin-bottom: 4px; }
