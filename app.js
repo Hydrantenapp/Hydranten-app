@@ -1189,6 +1189,7 @@ function ensureLeafletMap(list, containerId, neutralModus) {
     });
   }
 
+  if (istHauptkarte) zeigeGebiete();
   updateLeafletMarkers(list, neutralModus);
 
   // Übersichtskarten der Hydrantenkontrolle merken sich keine Position, sondern passen sich immer
@@ -1200,6 +1201,123 @@ function ensureLeafletMap(list, containerId, neutralModus) {
 
   // Leaflet berechnet seine Größe beim ersten Init manchmal falsch (Layout noch nicht final) -> nachjustieren
   setTimeout(() => { if (leafletMap) leafletMap.invalidateSize(); }, 80);
+}
+
+/* ---------- Ungefähre Gebiete der Einheiten (Karte bei "Alle Einheiten") ----------
+   Keine amtlichen Grenzen: Jeder Punkt der Karte gehört zu der Einheit, deren Hydranten dort am nächsten liegen,
+   höchstens GEBIET_RADIUS_M vom nächsten Hydranten entfernt. Wird aus dem vorhandenen Bestand berechnet (auch
+   offline) und passt sich deshalb von selbst an, sobald Hydranten dazukommen. */
+const GEBIET_RADIUS_M = 420, GEBIET_ZELLE_M = 40, GEBIET_MIN_FLAECHE_M2 = 60000;
+const GEBIET_FARBEN = ["#1565C0", "#8E24AA", "#00838F", "#EF6C00", "#5D4037", "#AD1457", "#283593", "#558B2F", "#00695C", "#6A1B9A", "#A66A00", "#37474F"];
+let gebieteCache = { schluessel: null, gebiete: [] };
+
+function gebietFarbe(einheit) { return GEBIET_FARBEN[Math.max(0, EINHEITEN.indexOf(einheit)) % GEBIET_FARBEN.length]; }
+
+function berechneGebiete(hydranten) {
+  const pts = hydranten.filter((h) => typeof h.lat === "number" && typeof h.lng === "number" && EINHEITEN.includes(h.einheit)
+    && h.lat > 51.6 && h.lat < 52 && h.lng > 5.8 && h.lng < 6.5); // grobe Tippfehler sollen das Raster nicht sprengen
+  if (!pts.length) return [];
+  const lat0 = 51.79, mLat = 111250, mLng = 111320 * Math.cos((lat0 * Math.PI) / 180), Z = GEBIET_ZELLE_M, R = GEBIET_RADIUS_M;
+  const xs = pts.map((p) => p.lng * mLng), ys = pts.map((p) => p.lat * mLat);
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (let i = 0; i < pts.length; i++) { minX = Math.min(minX, xs[i]); maxX = Math.max(maxX, xs[i]); minY = Math.min(minY, ys[i]); maxY = Math.max(maxY, ys[i]); }
+  const rand = R + 3 * Z;
+  minX -= rand; minY -= rand;
+  const B = Math.ceil((maxX + rand - minX) / Z) + 1, H = Math.ceil((maxY + rand - minY) / Z) + 1;
+  const einheiten = EINHEITEN.filter((e) => pts.some((p) => p.einheit === e));
+  const punkte = einheiten.map(() => new Float32Array(B * H)), naechster = new Float32Array(B * H).fill(1e6);
+  // 1) Jeder Hydrant wirkt auf die Rasterpunkte im Umkreis, nahe stark und entfernt schwach
+  const reich = Math.ceil((R + 2 * Z) / Z);
+  for (let i = 0; i < pts.length; i++) {
+    const f = punkte[einheiten.indexOf(pts[i].einheit)], cx = Math.round((xs[i] - minX) / Z), cy = Math.round((ys[i] - minY) / Z);
+    for (let y = Math.max(0, cy - reich); y <= Math.min(H - 1, cy + reich); y++) for (let x = Math.max(0, cx - reich); x <= Math.min(B - 1, cx + reich); x++) {
+      const dx = minX + x * Z - xs[i], dy = minY + y * Z - ys[i], q = dx * dx + dy * dy, k = y * B + x;
+      f[k] += 1 / Math.pow(q + 900, 1.5);
+      const d = Math.sqrt(q);
+      if (d < naechster[k]) naechster[k] = d;
+    }
+  }
+  const zuLatLng = (x, y) => [(minY + y * Z) / mLat, (minX + x * Z) / mLng];
+  // 2) Je Einheit die Linie ziehen, an der sie gegenüber den Nachbarn nicht mehr überwiegt oder der Umkreis endet
+  return einheiten.map((einheit, e) => {
+    const w = new Float32Array(B * H);
+    for (let k = 0; k < w.length; k++) {
+      let andere = 0;
+      for (let j = 0; j < punkte.length; j++) if (j !== e && punkte[j][k] > andere) andere = punkte[j][k];
+      const summe = punkte[e][k] + andere;
+      w[k] = Math.min(summe > 0 ? (punkte[e][k] - andere) / summe : -1, (R - naechster[k]) / R);
+      if (w[k] === 0) w[k] = -1e-6;
+    }
+    const ringe = konturRinge(w, B, H).filter((r) => Math.abs(ringFlaeche(r)) * Z * Z >= GEBIET_MIN_FLAECHE_M2);
+    if (!ringe.length) return null;
+    // Beschriftung: Punkt im größten Teilgebiet, der am nächsten an dessen Mitte liegt
+    const gross = ringe.reduce((a, b) => (Math.abs(ringFlaeche(b)) > Math.abs(ringFlaeche(a)) ? b : a));
+    const mx = gross.reduce((a, p) => a + p[0], 0) / gross.length, my = gross.reduce((a, p) => a + p[1], 0) / gross.length;
+    let best = null, bestD = Infinity;
+    for (let y = 0; y < H; y++) for (let x = 0; x < B; x++) {
+      if (w[y * B + x] <= 0.2) continue;
+      const d = (x - mx) ** 2 + (y - my) ** 2;
+      if (d < bestD) { bestD = d; best = [x, y]; }
+    }
+    return { einheit, ringe: ringe.map((r) => r.map((p) => zuLatLng(p[0], p[1]))), mitte: zuLatLng(...(best || [mx, my])) };
+  }).filter(Boolean);
+}
+function ringFlaeche(r) {
+  let a = 0;
+  for (let i = 0; i < r.length; i++) { const p = r[i], q = r[(i + 1) % r.length]; a += p[0] * q[1] - q[0] * p[1]; }
+  return a / 2;
+}
+// Marching Squares: geschlossene Linien, an denen w das Vorzeichen wechselt (Rasterkoordinaten)
+function konturRinge(w, B, H) {
+  const weiter = new Map(), punkt = new Map();
+  const waag = (x, y) => { const k = `w${x},${y}`; if (!punkt.has(k)) { const a = w[y * B + x], b = w[y * B + x + 1]; punkt.set(k, [x + a / (a - b), y]); } return k; };
+  const senk = (x, y) => { const k = `s${x},${y}`; if (!punkt.has(k)) { const a = w[y * B + x], b = w[(y + 1) * B + x]; punkt.set(k, [x, y + a / (a - b)]); } return k; };
+  const verbinde = (a, b) => { weiter.set(a, [...(weiter.get(a) || []), b]); weiter.set(b, [...(weiter.get(b) || []), a]); };
+  for (let y = 0; y < H - 1; y++) for (let x = 0; x < B - 1; x++) {
+    const n = (w[y * B + x] > 0 ? 1 : 0) | (w[y * B + x + 1] > 0 ? 2 : 0) | (w[(y + 1) * B + x + 1] > 0 ? 4 : 0) | (w[(y + 1) * B + x] > 0 ? 8 : 0);
+    if (n === 0 || n === 15) continue;
+    const u = () => waag(x, y), o = () => waag(x, y + 1), l = () => senk(x, y), r = () => senk(x + 1, y);
+    if (n === 1 || n === 14) verbinde(l(), u());
+    else if (n === 2 || n === 13) verbinde(u(), r());
+    else if (n === 4 || n === 11) verbinde(r(), o());
+    else if (n === 8 || n === 7) verbinde(o(), l());
+    else if (n === 3 || n === 12) verbinde(l(), r());
+    else if (n === 6 || n === 9) verbinde(u(), o());
+    else if (n === 5) { verbinde(l(), u()); verbinde(r(), o()); }
+    else { verbinde(u(), r()); verbinde(o(), l()); }
+  }
+  const ringe = [], benutzt = new Set();
+  for (const start of weiter.keys()) {
+    if (benutzt.has(start)) continue;
+    const ring = [];
+    let k = start;
+    while (k && !benutzt.has(k)) { benutzt.add(k); ring.push(punkt.get(k)); k = (weiter.get(k) || []).find((n) => !benutzt.has(n)); }
+    if (ring.length > 3) ringe.push(ring);
+  }
+  return ringe;
+}
+
+function zeigeGebiete() {
+  if (!leafletMap || state.karteEinheit !== "alle") return;
+  let gebiete = [];
+  try {
+    const schluessel = state.hydranten.map((h) => `${h.lat},${h.lng},${h.einheit}`).join("|");
+    if (gebieteCache.schluessel !== schluessel) gebieteCache = { schluessel, gebiete: berechneGebiete(state.hydranten) };
+    gebiete = gebieteCache.gebiete;
+  } catch (e) { console.warn("Gebiete nicht berechnet", e); return; } // die Karte muss auch ohne Grenzen funktionieren
+  // eigene Ebenen: Flächen unter den Hydranten, Namen darüber, beides nicht antippbar
+  leafletMap.createPane("gebiete").style.zIndex = 350;
+  const namen = leafletMap.createPane("gebietsnamen");
+  namen.style.zIndex = 620;
+  namen.style.pointerEvents = "none";
+  gebiete.forEach((g) => {
+    const farbe = gebietFarbe(g.einheit);
+    L.polygon(g.ringe, { pane: "gebiete", interactive: false, color: farbe, weight: 3, opacity: 0.9, fillColor: farbe, fillOpacity: 0.07, smoothFactor: 1.5 }).addTo(leafletMap);
+    L.marker(g.mitte, {
+      pane: "gebietsnamen", interactive: false, keyboard: false,
+      icon: L.divIcon({ className: "gebiet-name", iconSize: [0, 0], html: `<span style="color:${farbe};">${esc(g.einheit)}</span>` }),
+    }).addTo(leafletMap);
+  });
 }
 
 function updateLeafletMarkers(list, neutralModus) {
@@ -1462,7 +1580,7 @@ function renderKarte() {
     ${filterChipsHTML()}
     <div class="card" style="padding:0;overflow:hidden;">
       <div id="leaflet-map"></div>
-      <p class="map-note" style="padding:8px 12px 10px;margin:0;">© OpenStreetMap-Mitwirkende</p>
+      <p class="map-note" style="padding:8px 12px 10px;margin:0;">© OpenStreetMap-Mitwirkende${state.karteEinheit === "alle" ? " · Grenzen ungefähr, aus den Hydranten berechnet" : ""}</p>
     </div>
     ${list.length === 0 ? `<div class="empty-state">Keine Treffer.</div>` : list.map(hydrantRowHTML).join("")}
   `;
