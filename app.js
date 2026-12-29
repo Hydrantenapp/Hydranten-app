@@ -315,7 +315,8 @@ function fmtDist(m) {
   if (m == null || Number.isNaN(m)) return "–";
   return m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toFixed(2)} km`;
 }
-function todayStr() { return new Date().toISOString().slice(0, 10); }
+// Datum des Geräts, nicht toISOString(): das rechnet in Weltzeit und liefert nach Mitternacht noch den Vortag.
+function todayStr() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; }
 function zustandLabel(v) { return (ZUSTAENDE.find((z) => z.value === v) || ZUSTAENDE[0]).label; }
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
