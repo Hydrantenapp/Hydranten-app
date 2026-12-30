@@ -122,6 +122,36 @@ function offenInfo(h) {
   const nwOk = !!h.nennweite || (n && !!n.nennweite) || !!(r && r.nw);
   return { n, r, posOk, nwOk, offen: !posOk || !nwOk };
 }
+/* Zählt offene Hydranten (Position oder Nennweite fehlt) je Einheit und für die aktuelle Auswahl */
+function offenZaehlung(liste) {
+  let offen = 0, ohnePos = 0, ohneNw = 0;
+  for (const h of liste) {
+    const i = offenInfo(h);
+    if (i.offen) offen++;
+    if (!i.posOk) ohnePos++;
+    if (!i.nwOk) ohneNw++;
+  }
+  return { gesamt: liste.length, offen, ohnePos, ohneNw };
+}
+function offenJeEinheit() {
+  const m = new Map();
+  for (const h of state.liste) {
+    const e = h.einheit || "";
+    const z = m.get(e) || { gesamt: 0, offen: 0 };
+    z.gesamt++;
+    if (offenInfo(h).offen) z.offen++;
+    m.set(e, z);
+  }
+  return m;
+}
+function auswahlZeile() {
+  if (!state.fEinheit && !state.fBezirk) return "";
+  const basis = state.liste.filter((h) => (!state.fEinheit || h.einheit === state.fEinheit) && (!state.fBezirk || h.bezirk === state.fBezirk));
+  const z = offenZaehlung(basis);
+  const name = [state.fEinheit, state.fBezirk ? "Bezirk " + state.fBezirk : ""].filter(Boolean).join(", ");
+  const detail = z.offen ? ` (Position fehlt: ${z.ohnePos}, Nennweite fehlt: ${z.ohneNw})` : "";
+  return `<p class="note" id="auswahl-info" style="margin-top:8px"><b>${esc(name)}:</b> ${z.offen === 0 ? "alles erfasst" : `${z.offen} von ${z.gesamt} noch offen`}${detail}</p>`;
+}
 function sichtbareListe() {
   const q = state.suche.trim().toLowerCase();
   return state.liste.filter((h) => {
@@ -159,6 +189,7 @@ function render() {
 function renderHome() {
   const offen = state.liste.filter((h) => offenInfo(h).offen).length;
   const sicht = sichtbareListe();
+  const jeEinheit = offenJeEinheit();
   const zeigen = sicht.slice(0, MAX_ANZEIGE);
   const geladen = state.meta.listeGeladen ? `${esc(state.meta.listeName || "Datei")} · ${fmtZeit(state.meta.listeGeladen)}` : "noch keine Liste geladen";
   return `
@@ -189,9 +220,10 @@ function renderHome() {
         <button class="chip" data-filter="alle" data-active="${state.filter === "alle"}">Alle</button>
       </div>
       <div class="row">
-        <select id="f-einheit"><option value="">Alle Einheiten</option>${werte("einheit").map((v) => `<option ${state.fEinheit === v ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
+        <select id="f-einheit"><option value="">Alle Einheiten</option>${werte("einheit").map((v) => { const z = jeEinheit.get(v) || { offen: 0 }; return `<option value="${esc(v)}" ${state.fEinheit === v ? "selected" : ""}>${esc(v)} · ${z.offen} offen</option>`; }).join("")}</select>
         <select id="f-bezirk"><option value="">Alle Bezirke</option>${werte("bezirk").map((v) => `<option ${state.fBezirk === v ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
       </div>
+      ${auswahlZeile()}
       <input type="search" id="suche" style="margin-top:8px" placeholder="Name, Nummer, Einheit suchen" value="${esc(state.suche)}" />
       <div style="margin-top:10px;">
         ${zeigen.length === 0 ? `<p class="note">${state.liste.length === 0 ? "Noch keine Hydranten geladen. Bitte oben die Liste aus Excel laden." : "Nichts in dieser Auswahl."}</p>` : zeigen.map(itemHTML).join("")}
