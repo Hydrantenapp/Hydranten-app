@@ -1365,6 +1365,8 @@ function konturRinge(w, B, H) {
 /* ---------- Ungefähre Bezirksgrenzen des LZ Kleve (nur App-Admin, per Knopf ein-/ausblendbar) ----------
    Gleiche Idee wie bei den Einheiten: Innerhalb des Gebiets gehört jeder Punkt zum Bezirk des nächstgelegenen
    Hydranten. Wird aus dem Bestand berechnet und passt sich an, sobald sich Bezirk oder Position ändern. */
+// Je größer die GLATT-Werte (m²), desto gerader die Linien; am Außenrand kleiner, damit er zur Einheitengrenze passt
+const BEZIRK_GLATT_M2 = 9000, BEZIRK_GLATT_RAND_M2 = 1500, BEZIRK_MIN_ZELLEN = 6;
 const BEZIRKE_EINHEIT = "LZ Kleve", BEZIRK_ZELLE_M = 20, BEZIRKE_KEY = "bezirksgrenzenSichtbar";
 const BEZIRK_FARBEN = ["#C62828", "#1565C0", "#2E7D32", "#8E24AA", "#E65100", "#00838F", "#5D4037", "#AD1457"];
 let bezirkeCache = { schluessel: null, bezirke: [] };
@@ -1415,19 +1417,100 @@ function berechneBezirke(hydranten, umriss) {
     const frei = BEZIRK_FARBEN.map((_, i) => (e + i) % BEZIRK_FARBEN.length).find((i) => !belegt.includes(i));
     farbe[e] = frei === undefined ? e % BEZIRK_FARBEN.length : frei;
   });
-  const zuLatLng = (x, y) => [(minY + y * Z) / mLat, (minX + x * Z) / mLng];
-  return namen.map((name, e) => {
-    const w = new Float32Array(B * H);
-    let mitte = null, tief = 0;
-    for (let k = 0; k < w.length; k++) {
-      w[k] = erster[k] < 0 ? -Z : Math.min(((erster[k] === e ? d2[k] : d1[k]) - abst[k * N + e]) / 2, rand[k]);
-      if (w[k] === 0) w[k] = -1e-3;
-      if (w[k] > tief) { tief = w[k]; mitte = [k % B, Math.floor(k / B)]; } // Nummer dort, wo am meisten Platz ist
+  // Winzige Splitter dem angrenzenden Bezirk zuschlagen, sonst wird das Bild unruhig
+  const feld = new Int16Array(B * H);
+  for (let k = 0; k < feld.length; k++) feld[k] = rand[k] > 0 ? erster[k] : -1;
+  const gesehen = new Uint8Array(B * H);
+  for (let k = 0; k < feld.length; k++) {
+    if (gesehen[k] || feld[k] < 0) continue;
+    const teil = [k], um = {};
+    gesehen[k] = 1;
+    for (let i = 0; i < teil.length; i++) for (const n of [teil[i] - 1, teil[i] + 1, teil[i] - B, teil[i] + B]) {
+      if (feld[n] === feld[k]) { if (!gesehen[n]) { gesehen[n] = 1; teil.push(n); } }
+      else um[feld[n]] = (um[feld[n]] || 0) + 1;
     }
-    const ringe = konturRinge(w, B, H);
+    if (teil.length >= BEZIRK_MIN_ZELLEN) continue;
+    const ziel = Number(Object.keys(um).reduce((p, q) => (um[q] > um[p] ? q : p)));
+    teil.forEach((n) => { feld[n] = ziel; });
+  }
+  const linien = begradigteLinien(feld, B, H, pts.map((_, i) => [(xs[i] - minX) / Z, (ys[i] - minY) / Z]),
+    (l, r) => (l < 0 || r < 0 ? BEZIRK_GLATT_RAND_M2 : BEZIRK_GLATT_M2) / (Z * Z));
+  const zuLatLng = (p) => [(minY + p[1] * Z) / mLat, (minX + p[0] * Z) / mLng];
+  return namen.map((name, e) => {
+    let mitte = null, tief = 0;
+    for (let k = 0; k < feld.length; k++) {
+      if (feld[k] !== e || erster[k] !== e) continue;
+      const w = Math.min((d2[k] - d1[k]) / 2, rand[k]);
+      if (w > tief) { tief = w; mitte = [k % B, Math.floor(k / B)]; } // Nummer dort, wo am meisten Platz ist
+    }
+    const ringe = fuegeRinge(linien.filter((l) => l.seiten.includes(e)).map((l) => l.punkte));
     if (!ringe.length || !mitte) return null;
-    return { name, farbe: BEZIRK_FARBEN[farbe[e]], ringe: ringe.map((r) => r.map((p) => zuLatLng(p[0], p[1]))), mitte: zuLatLng(...mitte) };
+    return { name, farbe: BEZIRK_FARBEN[farbe[e]], ringe: ringe.map((r) => r.map(zuLatLng)), mitte: zuLatLng(mitte) };
   }).filter(Boolean);
+}
+
+// Trennlinien zwischen den Feldern, je Nachbarpaar nur einmal, damit beide Seiten genau dieselbe Linie bekommen. Danach
+// werden Knicke entfernt, solange dabei kein Hydrant und kein Eckpunkt die Seite wechselt. Koordinaten = Rasterpunkte.
+function begradigteLinien(feld, B, H, hydranten, grenzwert) {
+  const W = B + 1, kanten = new Map(); // Ecke -> [{ nach, seiten }], Ecke (x,y) liegt bei Rasterpunkt (x-0.5, y-0.5)
+  const kante = (a, b, l, r) => {
+    const seiten = l < r ? [l, r] : [r, l];
+    for (const [v, n] of [[a, b], [b, a]]) { if (!kanten.has(v)) kanten.set(v, []); kanten.get(v).push({ nach: n, seiten, id: Math.min(a, b) * 2 + (Math.abs(a - b) === 1 ? 0 : 1) }); }
+  };
+  for (let y = 0; y < H; y++) for (let x = 0; x < B; x++) {
+    const f = feld[y * B + x];
+    if (x + 1 < B && feld[y * B + x + 1] !== f) kante(y * W + x + 1, (y + 1) * W + x + 1, f, feld[y * B + x + 1]);
+    if (y + 1 < H && feld[(y + 1) * B + x] !== f) kante((y + 1) * W + x, (y + 1) * W + x + 1, f, feld[(y + 1) * B + x]);
+  }
+  const benutzt = new Set(), linien = [], ort = (v) => [(v % W) - 0.5, Math.floor(v / W) - 0.5];
+  const laufe = (start, erste) => {
+    const punkte = [ort(start)];
+    let k = erste, v = start;
+    for (;;) {
+      benutzt.add(k.id); v = k.nach; punkte.push(ort(v));
+      if (v === start || kanten.get(v).length !== 2) break;
+      const n = kanten.get(v).find((q) => !benutzt.has(q.id));
+      if (!n) break;
+      k = n;
+    }
+    linien.push({ seiten: k.seiten, punkte });
+  };
+  const ecken = [...kanten.keys()].filter((v) => kanten.get(v).length !== 2);
+  for (const v of [...ecken, ...kanten.keys()]) for (const k of kanten.get(v)) if (!benutzt.has(k.id)) laufe(v, k);
+  const fest = [...hydranten, ...ecken.map(ort)];
+  linien.forEach((l) => {
+    const p = l.punkte, max = grenzwert(...l.seiten), flaeche = (i) => Math.abs((p[i][0] - p[i - 1][0]) * (p[i + 1][1] - p[i - 1][1]) - (p[i + 1][0] - p[i - 1][0]) * (p[i][1] - p[i - 1][1])) / 2;
+    const min = p[0][0] === p[p.length - 1][0] && p[0][1] === p[p.length - 1][1] ? 5 : 2;
+    const frei = (a, b, c) => {
+      const x0 = Math.min(a[0], b[0], c[0]), x1 = Math.max(a[0], b[0], c[0]), y0 = Math.min(a[1], b[1], c[1]), y1 = Math.max(a[1], b[1], c[1]);
+      return !fest.some((q) => q[0] >= x0 && q[0] <= x1 && q[1] >= y0 && q[1] <= y1 && q !== a && q !== c
+        && !(q[0] === a[0] && q[1] === a[1]) && !(q[0] === c[0] && q[1] === c[1]) && imRing(q, [a, b, c]));
+    };
+    while (p.length > min) {
+      let best = -1, bestF = max;
+      for (let i = 1; i < p.length - 1; i++) { const f = flaeche(i); if (f < bestF && (f === 0 || frei(p[i - 1], p[i], p[i + 1]))) { bestF = f; best = i; } }
+      if (best < 0) break;
+      p.splice(best, 1);
+    }
+  });
+  return linien;
+}
+
+// Setzt Linienstücke an ihren Enden zu geschlossenen Ringen zusammen
+function fuegeRinge(stuecke) {
+  const rest = stuecke.map((s) => s.slice()), gleich = (a, b) => a[0] === b[0] && a[1] === b[1], ringe = [];
+  while (rest.length) {
+    const ring = rest.pop();
+    while (!gleich(ring[0], ring[ring.length - 1])) {
+      const ende = ring[ring.length - 1], i = rest.findIndex((s) => gleich(s[0], ende) || gleich(s[s.length - 1], ende));
+      if (i < 0) break;
+      const s = rest.splice(i, 1)[0];
+      if (!gleich(s[0], ende)) s.reverse();
+      ring.push(...s.slice(1));
+    }
+    if (ring.length > 3) ringe.push(ring);
+  }
+  return ringe;
 }
 
 function zeigeBezirke() {
@@ -1445,7 +1528,7 @@ function zeigeBezirke() {
   namen.style.zIndex = 610;
   namen.style.pointerEvents = "none";
   bezirke.forEach((b) => {
-    L.polygon(b.ringe, { pane: "bezirke", interactive: false, color: b.farbe, weight: 2, opacity: 0.9, fillColor: b.farbe, fillOpacity: 0.12, smoothFactor: 1 }).addTo(leafletMap);
+    L.polygon(b.ringe, { pane: "bezirke", interactive: false, color: b.farbe, weight: 2, opacity: 0.9, fillColor: b.farbe, fillOpacity: 0.12, smoothFactor: 0 }).addTo(leafletMap);
     L.marker(b.mitte, {
       pane: "bezirksnamen", interactive: false, keyboard: false,
       icon: L.divIcon({ className: "gebiet-name bezirk-name", iconSize: [0, 0], html: `<span style="color:${b.farbe};">${esc(b.name)}</span>` }),
