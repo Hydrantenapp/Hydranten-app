@@ -162,7 +162,12 @@ function sichtbareListe() {
     if (state.fBezirk && h.bezirk !== state.fBezirk) return false;
     if (!q) return true;
     return [h.name, h.nrNeu, h.nrAlt, h.einheit, h.bezirk].some((x) => String(x || "").toLowerCase().includes(q));
-  }).sort((a, b) => String(a.name).localeCompare(String(b.name), "de"));
+  }).sort((a, b) => {
+    // erst nach Bezirk (Zahlen natürlich: 2 vor 10, ohne Bezirk ans Ende), dann nach Name
+    const ba = String(a.bezirk ?? "").trim(), bb = String(b.bezirk ?? "").trim();
+    if (!ba !== !bb) return ba ? -1 : 1;
+    return ba.localeCompare(bb, "de", { numeric: true }) || String(a.name).localeCompare(String(b.name), "de", { numeric: true });
+  });
 }
 function nichtExportiert() {
   let n = 0;
