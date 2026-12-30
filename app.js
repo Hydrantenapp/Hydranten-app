@@ -375,6 +375,7 @@ const state = {
   disclaimerText: "",
   infoDocKind: null, // "impressum" | "disclaimer" - welches Dokument gerade offen ist
   infoEditMode: false,
+  bezirksgrenzen: null, // Bezirksgrenzen auf der Karte (nur App-Admin); null = gemerkte Einstellung noch nicht gelesen
   karteEinheit: "alle", // wird beim Login auf die eigene Einheit gesetzt (Sonderrollen: "alle")
   kontrollStartdatum: null, // Bezugsdatum für die Statistik-Seite ("fertig" = letzteKontrolle >= dieses Datum)
   kontrollEnddatum1: null, // rein informativ, kein Einfluss auf die Berechnung
@@ -1189,7 +1190,7 @@ function ensureLeafletMap(list, containerId, neutralModus) {
     });
   }
 
-  if (istHauptkarte) zeigeGebiete();
+  if (istHauptkarte) { zeigeGebiete(); zeigeBezirke(); }
   updateLeafletMarkers(list, neutralModus);
 
   // Übersichtskarten der Hydrantenkontrolle merken sich keine Position, sondern passen sich immer
@@ -1269,17 +1270,6 @@ function berechneGebiete(hydranten) {
   }
   // 3) Platzhalter-Umrisse als Strecken in Metern
   const umrisse = platzhalter.map((e) => GEBIET_PLATZHALTER[e].ringe.map((r) => r.map((p) => [p[1] * mLng, p[0] * mLat])));
-  const abstandUmriss = (px, py, ringe) => { // positiv = außerhalb
-    let min = Infinity, drin = false;
-    for (const r of ringe) for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
-      const [ax, ay] = r[i], [bx, by] = r[j], vx = bx - ax, vy = by - ay;
-      const t = Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / (vx * vx + vy * vy || 1)));
-      const q = (px - ax - t * vx) ** 2 + (py - ay - t * vy) ** 2;
-      if (q < min) min = q;
-      if ((ay > py) !== (by > py) && px < ((bx - ax) * (py - ay)) / (by - ay) + ax) drin = !drin;
-    }
-    return drin ? -Math.sqrt(min) : Math.sqrt(min);
-  };
   const fremd = new Float32Array(B * H).fill(FERN);
   if (umrisse.length) for (let k = 0; k < fremd.length; k++) {
     if (innen[k] <= C - 2 * Z) continue;
@@ -1318,6 +1308,17 @@ function berechneGebiete(hydranten) {
     }
     return { einheit, ringe: ringe.map((r) => r.map((p) => zuLatLng(p[0], p[1]))), mitte: zuLatLng(...(best || [mx, my])) };
   }).filter(Boolean);
+}
+function abstandUmriss(px, py, ringe) { // Meter zur Linie, positiv = außerhalb
+  let min = Infinity, drin = false;
+  for (const r of ringe) for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+    const [ax, ay] = r[i], [bx, by] = r[j], vx = bx - ax, vy = by - ay;
+    const t = Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / (vx * vx + vy * vy || 1)));
+    const q = (px - ax - t * vx) ** 2 + (py - ay - t * vy) ** 2;
+    if (q < min) min = q;
+    if ((ay > py) !== (by > py) && px < ((bx - ax) * (py - ay)) / (by - ay) + ax) drin = !drin;
+  }
+  return drin ? -Math.sqrt(min) : Math.sqrt(min);
 }
 function imRing(p, r) {
   let drin = false;
@@ -1361,13 +1362,114 @@ function konturRinge(w, B, H) {
   return ringe;
 }
 
+/* ---------- Ungefähre Bezirksgrenzen des LZ Kleve (nur App-Admin, per Knopf ein-/ausblendbar) ----------
+   Gleiche Idee wie bei den Einheiten: Innerhalb des Gebiets gehört jeder Punkt zum Bezirk des nächstgelegenen
+   Hydranten. Wird aus dem Bestand berechnet und passt sich an, sobald sich Bezirk oder Position ändern. */
+const BEZIRKE_EINHEIT = "LZ Kleve", BEZIRK_ZELLE_M = 20, BEZIRKE_KEY = "bezirksgrenzenSichtbar";
+const BEZIRK_FARBEN = ["#C62828", "#1565C0", "#2E7D32", "#8E24AA", "#E65100", "#00838F", "#5D4037", "#AD1457"];
+let bezirkeCache = { schluessel: null, bezirke: [] };
+
+function kannBezirksgrenzen() { return istAppAdmin() && (state.karteEinheit === "alle" || state.karteEinheit === BEZIRKE_EINHEIT); }
+function bezirksgrenzenAn() {
+  if (!kannBezirksgrenzen()) return false;
+  if (state.bezirksgrenzen === null) { try { state.bezirksgrenzen = localStorage.getItem(BEZIRKE_KEY) === "1"; } catch (e) { state.bezirksgrenzen = false; } }
+  return state.bezirksgrenzen;
+}
+
+function berechneBezirke(hydranten, umriss) {
+  const pts = hydranten.filter((h) => h.einheit === BEZIRKE_EINHEIT && typeof h.lat === "number" && typeof h.lng === "number"
+    && (h.bezirk || "").trim() && !istSonderBezirk(h));
+  if (!pts.length || !umriss) return [];
+  const mLat = 111250, mLng = 111320 * Math.cos((51.79 * Math.PI) / 180), Z = BEZIRK_ZELLE_M;
+  const ringeM = umriss.ringe.map((r) => r.map((p) => [p[1] * mLng, p[0] * mLat]));
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  ringeM.forEach((r) => r.forEach(([x, y]) => { minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y); }));
+  minX -= 2 * Z; minY -= 2 * Z;
+  const B = Math.ceil((maxX - minX) / Z) + 3, H = Math.ceil((maxY - minY) / Z) + 3;
+  const namen = [...new Set(pts.map((h) => h.bezirk.trim()))].sort((a, b) => a.localeCompare(b, "de", { numeric: true }));
+  const xs = pts.map((h) => h.lng * mLng), ys = pts.map((h) => h.lat * mLat), nr = pts.map((h) => namen.indexOf(h.bezirk.trim()));
+  // Je Rasterpunkt: Abstand zu jedem Bezirk, nächster und zweitnächster Bezirk, Abstand zum Außenrand
+  const N = namen.length, abst = new Float32Array(B * H * N).fill(1e10);
+  const erster = new Int16Array(B * H).fill(-1), d1 = new Float32Array(B * H), d2 = new Float32Array(B * H), rand = new Float32Array(B * H);
+  for (let k = 0; k < B * H; k++) {
+    const px = minX + (k % B) * Z, py = minY + Math.floor(k / B) * Z, o = k * N;
+    rand[k] = -abstandUmriss(px, py, ringeM);
+    if (rand[k] < -2 * Z) continue;
+    for (let i = 0; i < pts.length; i++) {
+      const dx = px - xs[i], dy = py - ys[i], q = dx * dx + dy * dy, z = o + nr[i];
+      if (q < abst[z]) abst[z] = q;
+    }
+    let a = -1, m1 = Infinity, m2 = Infinity;
+    for (let e = 0; e < N; e++) { const d = (abst[o + e] = Math.sqrt(abst[o + e])); if (d < m1) { m2 = m1; m1 = d; a = e; } else if (d < m2) m2 = d; }
+    erster[k] = a; d1[k] = m1; d2[k] = m2;
+  }
+  // Benachbarte Bezirke bekommen unterschiedliche Farben
+  const nachbarn = namen.map(() => new Set());
+  for (let k = 0; k < B * H; k++) for (const n of [k + 1, k + B]) {
+    if (n >= B * H || rand[k] <= 0 || rand[n] <= 0 || erster[k] === erster[n]) continue;
+    nachbarn[erster[k]].add(erster[n]); nachbarn[erster[n]].add(erster[k]);
+  }
+  const farbe = [];
+  namen.forEach((_, e) => {
+    const belegt = [...nachbarn[e]].map((n) => farbe[n]);
+    const frei = BEZIRK_FARBEN.map((_, i) => (e + i) % BEZIRK_FARBEN.length).find((i) => !belegt.includes(i));
+    farbe[e] = frei === undefined ? e % BEZIRK_FARBEN.length : frei;
+  });
+  const zuLatLng = (x, y) => [(minY + y * Z) / mLat, (minX + x * Z) / mLng];
+  return namen.map((name, e) => {
+    const w = new Float32Array(B * H);
+    let mitte = null, tief = 0;
+    for (let k = 0; k < w.length; k++) {
+      w[k] = erster[k] < 0 ? -Z : Math.min(((erster[k] === e ? d2[k] : d1[k]) - abst[k * N + e]) / 2, rand[k]);
+      if (w[k] === 0) w[k] = -1e-3;
+      if (w[k] > tief) { tief = w[k]; mitte = [k % B, Math.floor(k / B)]; } // Nummer dort, wo am meisten Platz ist
+    }
+    const ringe = konturRinge(w, B, H);
+    if (!ringe.length || !mitte) return null;
+    return { name, farbe: BEZIRK_FARBEN[farbe[e]], ringe: ringe.map((r) => r.map((p) => zuLatLng(p[0], p[1]))), mitte: zuLatLng(...mitte) };
+  }).filter(Boolean);
+}
+
+function zeigeBezirke() {
+  if (!leafletMap || !bezirksgrenzenAn()) return;
+  let bezirke = [];
+  try {
+    const schluessel = state.hydranten.map((h) => `${h.lat},${h.lng},${h.einheit},${h.bezirk}`).join("|");
+    if (bezirkeCache.schluessel !== schluessel) {
+      bezirkeCache = { schluessel, bezirke: berechneBezirke(state.hydranten, holeGebiete().find((g) => g.einheit === BEZIRKE_EINHEIT)) };
+    }
+    bezirke = bezirkeCache.bezirke;
+  } catch (e) { console.warn("Bezirke nicht berechnet", e); return; }
+  leafletMap.createPane("bezirke").style.zIndex = 360;
+  const namen = leafletMap.createPane("bezirksnamen");
+  namen.style.zIndex = 610;
+  namen.style.pointerEvents = "none";
+  bezirke.forEach((b) => {
+    L.polygon(b.ringe, { pane: "bezirke", interactive: false, color: b.farbe, weight: 2, opacity: 0.9, fillColor: b.farbe, fillOpacity: 0.12, smoothFactor: 1 }).addTo(leafletMap);
+    L.marker(b.mitte, {
+      pane: "bezirksnamen", interactive: false, keyboard: false,
+      icon: L.divIcon({ className: "gebiet-name bezirk-name", iconSize: [0, 0], html: `<span style="color:${b.farbe};">${esc(b.name)}</span>` }),
+    }).addTo(leafletMap);
+  });
+}
+
+function bezirksgrenzenKnopfHTML() {
+  if (!kannBezirksgrenzen()) return "";
+  const an = bezirksgrenzenAn();
+  return `<button type="button" id="btn-bezirksgrenzen" class="btn btn-outline btn-full" aria-pressed="${an}" style="margin-bottom:12px;">${an ? "Bezirksgrenzen ausblenden" : "Bezirksgrenzen einblenden"}</button>`;
+}
+
+function holeGebiete() {
+  const schluessel = state.hydranten.map((h) => `${h.lat},${h.lng},${h.einheit}`).join("|");
+  if (gebieteCache.schluessel !== schluessel) gebieteCache = { schluessel, gebiete: berechneGebiete(state.hydranten) };
+  return gebieteCache.gebiete;
+}
+
 function zeigeGebiete() {
   if (!leafletMap || state.karteEinheit !== "alle") return;
   let gebiete = [];
   try {
-    const schluessel = state.hydranten.map((h) => `${h.lat},${h.lng},${h.einheit}`).join("|");
-    if (gebieteCache.schluessel !== schluessel) gebieteCache = { schluessel, gebiete: berechneGebiete(state.hydranten) };
-    gebiete = gebieteCache.gebiete;
+    gebiete = holeGebiete();
   } catch (e) { console.warn("Gebiete nicht berechnet", e); return; } // die Karte muss auch ohne Grenzen funktionieren
   // eigene Ebenen: Flächen unter den Hydranten, Namen darüber, beides nicht antippbar
   leafletMap.createPane("gebiete").style.zIndex = 350;
@@ -1642,9 +1744,10 @@ function renderKarte() {
       ${state.search ? `<button type="button" id="search-clear" class="search-clear-btn" aria-label="Suche löschen">✕</button>` : ""}
     </div>
     ${filterChipsHTML()}
+    ${bezirksgrenzenKnopfHTML()}
     <div class="card" style="padding:0;overflow:hidden;">
       <div id="leaflet-map"></div>
-      <p class="map-note" style="padding:8px 12px 10px;margin:0;">© OpenStreetMap-Mitwirkende${state.karteEinheit === "alle" ? " · Grenzen ungefähr, aus den Hydranten berechnet" : ""}</p>
+      <p class="map-note" style="padding:8px 12px 10px;margin:0;">© OpenStreetMap-Mitwirkende${state.karteEinheit === "alle" || bezirksgrenzenAn() ? " · Grenzen ungefähr, aus den Hydranten berechnet" : ""}</p>
     </div>
     ${list.length === 0 ? `<div class="empty-state">Keine Treffer.</div>` : list.map(hydrantRowHTML).join("")}
   `;
@@ -2788,6 +2891,13 @@ function attachHandlers() {
     state.bezirkFilter = e.target.value;
     render();
     fitLeafletToList(filteredListKarte());
+  });
+
+  const bezirksgrenzenBtn = document.getElementById("btn-bezirksgrenzen");
+  if (bezirksgrenzenBtn) bezirksgrenzenBtn.addEventListener("click", () => {
+    state.bezirksgrenzen = !bezirksgrenzenAn();
+    try { localStorage.setItem(BEZIRKE_KEY, state.bezirksgrenzen ? "1" : "0"); } catch (e) {}
+    render();
   });
 
   const karteEinheitSel = document.getElementById("karte-einheit-select");
