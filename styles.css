@@ -717,3 +717,24 @@ body {
 .doc-toolbar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
 .doc-toolbar .doc-fmt { padding: 5px 10px; font-size: 12.5px; }
 .doc-hinweis { font-size: 11.5px; color: #9CA3AF; margin: 6px 0 0; line-height: 1.4; }
+
+/* Große Karte (App-Admin) */
+.gross-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 8px; }
+.gross-chip { border: 1px solid var(--border, #d6dadf); background: #fff; color: #374151; border-radius: 999px; padding: 7px 14px; font-size: 14px; cursor: pointer; }
+.gross-chip[data-active="true"] { background: #A62620; border-color: #A62620; color: #fff; }
+.gross-wrap { position: relative; border-radius: 12px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+#gross-map { width: 100%; height: calc(100dvh - 235px); min-height: 340px; background: #EEF2F4; }
+.gross-panel { position: absolute; z-index: 1000; left: 8px; right: 8px; bottom: 8px; background: #fff; border-radius: 12px; box-shadow: 0 4px 18px rgba(0,0,0,.28); padding: 10px 12px 12px; max-height: 70%; overflow: auto; }
+.gross-panel.hidden { display: none; }
+@media (min-width: 700px) { .gross-panel { left: auto; right: 10px; top: 10px; bottom: auto; width: 330px; } }
+.gross-panel-kopf { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
+.gross-sub { font-size: 12.5px; color: #6b7280; }
+.gross-x { border: 0; background: #f1f2f4; border-radius: 8px; width: 32px; height: 32px; font-size: 16px; cursor: pointer; }
+.gross-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.gross-grid label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: #6b7280; }
+.gross-grid input, .gross-grid select { font-size: 16px; padding: 8px 10px; border: 1px solid #d6dadf; border-radius: 8px; background: #fff; color: #111; width: 100%; box-sizing: border-box; }
+.gross-pos { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 10px 0 4px; font-size: 12.5px; color: #4b5563; }
+.gross-btns { display: flex; gap: 8px; margin-top: 8px; }
+.gross-pin { width: 26px; height: 26px; border-radius: 50%; background: #111827; border: 3px solid #fff; box-shadow: 0 0 0 2px #111827, 0 2px 6px rgba(0,0,0,.4); cursor: grab; }
+.leaflet-tooltip.gross-nr { background: transparent; border: 0; box-shadow: none; color: #fff; font-weight: 700; font-size: 11px; padding: 0; text-shadow: 0 0 2px rgba(0,0,0,.7); }
+.leaflet-tooltip.gross-nr::before { display: none; }
