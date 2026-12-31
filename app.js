@@ -1420,6 +1420,7 @@ function berechneBezirke(hydranten, umriss) {
   // Winzige Splitter dem angrenzenden Bezirk zuschlagen, sonst wird das Bild unruhig
   const feld = new Int16Array(B * H);
   for (let k = 0; k < feld.length; k++) feld[k] = rand[k] > 0 ? erster[k] : -1;
+  verbindeGleicheBezirke(feld, B, H, rand, xs, ys, nr, minX, minY, Z);
   const gesehen = new Uint8Array(B * H);
   for (let k = 0; k < feld.length; k++) {
     if (gesehen[k] || feld[k] < 0) continue;
@@ -1447,6 +1448,57 @@ function berechneBezirke(hydranten, umriss) {
     if (!ringe.length || !mitte) return null;
     return { name, farbe: BEZIRK_FARBEN[farbe[e]], ringe: ringe.map((r) => r.map(zuLatLng)), mitte: zuLatLng(mitte) };
   }).filter(Boolean);
+}
+
+// Teile desselben Bezirks, zwischen denen kein Hydrant eines anderen Bezirks liegt, werden durch einen schmalen Streifen
+// verbunden (statt in Stücke zu zerfallen, nur weil dazwischen Hydranten anderer Bezirke die Rasterzellen "wegnehmen").
+const VERBINDUNG_MAX_M = 130, VERBINDUNG_FREI_M = 14;
+function verbindeGleicheBezirke(feld, B, H, rand, xs, ys, nr, minX, minY, Z) {
+  const comp = new Int32Array(B * H).fill(-1);
+  let n = 0;
+  for (let k = 0; k < feld.length; k++) {
+    if (comp[k] >= 0 || feld[k] < 0) continue;
+    const st = [k]; comp[k] = n;
+    while (st.length) { const c = st.pop(); for (const q of [c - 1, c + 1, c - B, c + B]) if (q >= 0 && q < feld.length && comp[q] < 0 && feld[q] === feld[k]) { comp[q] = n; st.push(q); } }
+    n++;
+  }
+  const eltern = Array.from({ length: n }, (_, i) => i);
+  const wurzel = (a) => { while (eltern[a] !== a) a = eltern[a] = eltern[eltern[a]]; return a; };
+  const zelle = (i) => { const cx = Math.round((xs[i] - minX) / Z), cy = Math.round((ys[i] - minY) / Z); return cy * B + cx; };
+  const abstandStrecke = (px, py, ax, ay, bx, by) => {
+    const dx = bx - ax, dy = by - ay, t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy || 1)));
+    return Math.hypot(px - ax - t * dx, py - ay - t * dy);
+  };
+  const kandidaten = [];
+  for (let i = 0; i < xs.length; i++) for (let j = i + 1; j < xs.length; j++) {
+    if (nr[i] !== nr[j]) continue;
+    const d = Math.hypot(xs[i] - xs[j], ys[i] - ys[j]);
+    if (d > VERBINDUNG_MAX_M) continue;
+    const ci = comp[zelle(i)], cj = comp[zelle(j)];
+    if (ci < 0 || cj < 0 || ci === cj || feld[zelle(i)] !== nr[i] || feld[zelle(j)] !== nr[j]) continue;
+    kandidaten.push({ i, j, d, ci, cj });
+  }
+  kandidaten.sort((a, b) => a.d - b.d);
+  for (const c of kandidaten) {
+    if (wurzel(c.ci) === wurzel(c.cj)) continue;
+    let frei = true;
+    for (let q = 0; q < xs.length && frei; q++) {
+      if (nr[q] === nr[c.i]) continue;
+      if (Math.hypot(xs[q] - xs[c.i], ys[q] - ys[c.i]) < VERBINDUNG_FREI_M || Math.hypot(xs[q] - xs[c.j], ys[q] - ys[c.j]) < VERBINDUNG_FREI_M) continue; // direkt neben dem Hydranten selbst: liegt nicht dazwischen
+      if (abstandStrecke(xs[q], ys[q], xs[c.i], ys[c.i], xs[c.j], ys[c.j]) < VERBINDUNG_FREI_M) frei = false;
+    }
+    if (!frei) continue;
+    eltern[wurzel(c.ci)] = wurzel(c.cj);
+    const schritte = Math.ceil(c.d / (Z / 3));
+    for (let s = 0; s <= schritte; s++) {
+      const x = (xs[c.i] + (xs[c.j] - xs[c.i]) * s / schritte - minX) / Z, y = (ys[c.i] + (ys[c.j] - ys[c.i]) * s / schritte - minY) / Z;
+      for (let cy = Math.floor(y - 0.75); cy <= Math.ceil(y + 0.75); cy++) for (let cx = Math.floor(x - 0.75); cx <= Math.ceil(x + 0.75); cx++) {
+        if (cx < 0 || cy < 0 || cx >= B || cy >= H || (cx - x) ** 2 + (cy - y) ** 2 > 0.5625) continue;
+        const k = cy * B + cx;
+        if (rand[k] > 0) feld[k] = nr[c.i];
+      }
+    }
+  }
 }
 
 // Trennlinien zwischen den Feldern, je Nachbarpaar nur einmal, damit beide Seiten genau dieselbe Linie bekommen. Danach

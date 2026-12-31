@@ -1,5 +1,5 @@
 /* Hydranten Feuerwehr Kleve – © 2026 Simone Loosen. Alle Rechte vorbehalten. Siehe LICENSE. */
-const CACHE_NAME = "hydranten-app-v69";
+const CACHE_NAME = "hydranten-app-v70";
 const PRECACHE_URLS = [
   "./",
   "./index.html",
