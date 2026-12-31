@@ -1495,7 +1495,11 @@ function verbindeGleicheBezirke(feld, B, H, rand, xs, ys, nr, minX, minY, Z) {
       for (let cy = Math.floor(y - 0.75); cy <= Math.ceil(y + 0.75); cy++) for (let cx = Math.floor(x - 0.75); cx <= Math.ceil(x + 0.75); cx++) {
         if (cx < 0 || cy < 0 || cx >= B || cy >= H || (cx - x) ** 2 + (cy - y) ** 2 > 0.5625) continue;
         const k = cy * B + cx;
-        if (rand[k] > 0) feld[k] = nr[c.i];
+        if (rand[k] <= 0) continue;
+        const px = minX + cx * Z, py = minY + cy * Z; // Zelle nicht abtreten, wenn ein fremder Hydrant in oder direkt neben ihr liegt
+        let fremd = false;
+        for (let q = 0; q < xs.length && !fremd; q++) if (nr[q] !== nr[c.i] && Math.hypot(xs[q] - px, ys[q] - py) < 1.1 * Z) fremd = true;
+        if (!fremd) feld[k] = nr[c.i];
       }
     }
   }
@@ -1564,7 +1568,6 @@ function strassenMitte(p, seiten, hydranten) {
     if (!n.length || n[0].d > max2) return null;
     return { x: n.reduce((u, h) => u + h.x, 0) / n.length, y: n.reduce((u, h) => u + h.y, 0) / n.length };
   };
-  const neu = p.map((q) => q);
   for (let i = 1; i < p.length - 1; i++) {
     const a = seite(p[i], seiten[0]), b = seite(p[i], seiten[1]);
     if (!a || !b) continue;
@@ -1573,9 +1576,14 @@ function strassenMitte(p, seiten, hydranten) {
     const ux = p[i + 1][0] - p[i - 1][0], uy = p[i + 1][1] - p[i - 1][1], len = Math.hypot(ux, uy);
     if (!len) continue;
     const nx = -uy / len, ny = ux / len, k = (mx - p[i][0]) * nx + (my - p[i][1]) * ny;
-    neu[i] = [p[i][0] + k * nx, p[i][1] + k * ny];
+    // Kein Hydrant darf dabei die Seite wechseln: sonst nur einen Teil der Strecke verschieben (halbieren), notfalls gar nicht
+    for (let f = 1, versuch = 0; versuch < 4; f /= 2, versuch++) {
+      const q = [p[i][0] + k * f * nx, p[i][1] + k * f * ny];
+      if (hydranten.some((h) => imRing(h, [p[i - 1], p[i], q]) || imRing(h, [p[i + 1], p[i], q]))) continue;
+      p[i] = q;
+      break;
+    }
   }
-  for (let i = 1; i < p.length - 1; i++) p[i] = neu[i];
 }
 
 // Setzt Linienstücke an ihren Enden zu geschlossenen Ringen zusammen
