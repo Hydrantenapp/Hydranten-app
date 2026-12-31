@@ -738,3 +738,5 @@ body {
 .gross-pin { width: 26px; height: 26px; border-radius: 50%; background: #111827; border: 3px solid #fff; box-shadow: 0 0 0 2px #111827, 0 2px 6px rgba(0,0,0,.4); cursor: grab; }
 .leaflet-tooltip.gross-nr { background: transparent; border: 0; box-shadow: none; color: #fff; font-weight: 700; font-size: 11px; padding: 0; text-shadow: 0 0 2px rgba(0,0,0,.7); }
 .leaflet-tooltip.gross-nr::before { display: none; }
+.gross-anzahl { margin: 8px 0 0; padding: 7px 10px; background: #F4F5F6; border-radius: 8px; font-size: 13px; color: #374151; }
+.gross-anzahl:empty { display: none; }
