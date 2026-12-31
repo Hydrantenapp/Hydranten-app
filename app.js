@@ -1433,7 +1433,7 @@ function berechneBezirke(hydranten, umriss) {
     const ziel = Number(Object.keys(um).reduce((p, q) => (um[q] > um[p] ? q : p)));
     teil.forEach((n) => { feld[n] = ziel; });
   }
-  const linien = begradigteLinien(feld, B, H, pts.map((_, i) => [(xs[i] - minX) / Z, (ys[i] - minY) / Z]),
+  const linien = begradigteLinien(feld, B, H, pts.map((_, i) => [(xs[i] - minX) / Z, (ys[i] - minY) / Z, nr[i]]),
     (l, r) => (l < 0 || r < 0 ? BEZIRK_GLATT_RAND_M2 : BEZIRK_GLATT_M2) / (Z * Z));
   const zuLatLng = (p) => [(minY + p[1] * Z) / mLat, (minX + p[0] * Z) / mLng];
   return namen.map((name, e) => {
@@ -1492,8 +1492,38 @@ function begradigteLinien(feld, B, H, hydranten, grenzwert) {
       if (best < 0) break;
       p.splice(best, 1);
     }
+    strassenMitte(p, l.seiten, hydranten);
   });
   return linien;
+}
+
+// Liegt eine Grenze in einer Straße, deren eine Seite zum einen und die andere zum anderen Bezirk gehört, soll sie in der
+// Straßenmitte verlaufen: Jeder Zwischenpunkt wird quer zur Linie auf die Mitte zwischen den nächsten Hydranten der
+// einen Seite und denen der anderen Seite geschoben (Mittelwert aus bis zu drei je Seite, damit versetzte Hydranten die Linie
+// nicht schief ziehen). Die Lage entlang der Straße und die Endpunkte bleiben, so schließen die Ringe weiter.
+// Maße in Rasterzellen (1 Zelle = BEZIRK_ZELLE_M). Der nächste Hydrant jeder Seite muss höchstens STRASSE_MAX_M entfernt sein, sonst ist es keine Straße.
+const STRASSE_MAX_M = 30, STRASSE_ANZAHL = 3;
+function strassenMitte(p, seiten, hydranten) {
+  if (seiten[0] < 0 || seiten[1] < 0) return; // Außenrand: nicht anfassen
+  const max2 = (STRASSE_MAX_M / BEZIRK_ZELLE_M) ** 2;
+  const seite = (pt, e) => {
+    const n = hydranten.filter((h) => h[2] === e).map((h) => ({ x: h[0], y: h[1], d: (h[0] - pt[0]) ** 2 + (h[1] - pt[1]) ** 2 }))
+      .sort((u, v) => u.d - v.d).slice(0, STRASSE_ANZAHL);
+    if (!n.length || n[0].d > max2) return null;
+    return { x: n.reduce((u, h) => u + h.x, 0) / n.length, y: n.reduce((u, h) => u + h.y, 0) / n.length };
+  };
+  const neu = p.map((q) => q);
+  for (let i = 1; i < p.length - 1; i++) {
+    const a = seite(p[i], seiten[0]), b = seite(p[i], seiten[1]);
+    if (!a || !b) continue;
+    // Mitte zwischen beiden Seiten; die Linie wird nur quer zu ihrer eigenen Richtung dorthin verschoben
+    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    const ux = p[i + 1][0] - p[i - 1][0], uy = p[i + 1][1] - p[i - 1][1], len = Math.hypot(ux, uy);
+    if (!len) continue;
+    const nx = -uy / len, ny = ux / len, k = (mx - p[i][0]) * nx + (my - p[i][1]) * ny;
+    neu[i] = [p[i][0] + k * nx, p[i][1] + k * ny];
+  }
+  for (let i = 1; i < p.length - 1; i++) p[i] = neu[i];
 }
 
 // Setzt Linienstücke an ihren Enden zu geschlossenen Ringen zusammen
