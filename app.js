@@ -375,7 +375,7 @@ const state = {
   disclaimerText: "",
   infoDocKind: null, // "impressum" | "disclaimer" - welches Dokument gerade offen ist
   infoEditMode: false,
-  grossBezirke: true, grossNummern: false, grossEinheit: "alle", grossAuswahl: null, grossMehrfach: false, grossSet: new Set(), grossView: null, grossZurueck: false, grossHerkunft: "karte", // Große Karte (App-Admin)
+  grossBezirke: true, grossNummern: false, grossOhnePos: true, grossEinheit: "alle", grossAuswahl: null, grossMehrfach: false, grossSet: new Set(), grossView: null, grossZurueck: false, grossHerkunft: "karte", // Große Karte (App-Admin)
   bezirksgrenzen: null, // Bezirksgrenzen auf der Karte (nur App-Admin); null = gemerkte Einstellung noch nicht gelesen
   karteEinheit: "alle", // wird beim Login auf die eigene Einheit gesetzt (Sonderrollen: "alle")
   kontrollStartdatum: null, // Bezugsdatum für die Statistik-Seite ("fertig" = letzteKontrolle >= dieses Datum)
@@ -1630,11 +1630,53 @@ function zeigeBezirke() {
   });
 }
 
+/* Schätzt für Hydranten ohne Position eine ungefähre Lage anhand von Straße und Hausnummer: zwischen den Nachbar-Hausnummern
+   derselben Straße (bevorzugt auf derselben Straßenseite = gleiche gerade/ungerade Nummer), sonst bei der Straße, sonst beim
+   Bezirk. Reine Anzeigehilfe: gespeichert wird davon nichts, erst eine bewusst gesetzte Position wird zur echten Position. */
+function schaetzePositionen(hydranten) {
+  const norm = (t) => sucheNorm(t).replace(/[^a-z0-9]+/g, "");
+  const mitPos = hydranten.filter((h) => typeof h.lat === "number" && typeof h.lng === "number");
+  const strassen = new Map(), bezirke = new Map();
+  mitPos.forEach((h) => {
+    const t = splitStrasseHausnummer(h.name), k = norm(t.strasse), n = parseInt(t.hausnr, 10);
+    if (k) { if (!strassen.has(k)) strassen.set(k, []); strassen.get(k).push({ h, n: Number.isNaN(n) ? null : n }); }
+    const bk = `${h.einheit}|${(h.bezirk || "").trim()}`;
+    if ((h.bezirk || "").trim()) { if (!bezirke.has(bk)) bezirke.set(bk, []); bezirke.get(bk).push(h); }
+  });
+  const mittel = (l) => ({ lat: l.reduce((a, h) => a + h.lat, 0) / l.length, lng: l.reduce((a, h) => a + h.lng, 0) / l.length });
+  const belegt = new Map(); // gleiche Schätzpunkte leicht versetzen, damit sich nichts exakt überdeckt
+  const erg = new Map();
+  hydranten.filter((h) => typeof h.lat !== "number" || typeof h.lng !== "number").forEach((h) => {
+    const t = splitStrasseHausnummer(h.name), k = norm(t.strasse), n = parseInt(t.hausnr, 10), nb = (h.bezirk || "").trim();
+    let pos = null, art = null;
+    const liste = k ? strassen.get(k) : null;
+    if (liste && liste.length) {
+      const mitNr = liste.filter((x) => x.n !== null);
+      if (!Number.isNaN(n) && mitNr.length) {
+        const gleich = mitNr.filter((x) => x.n % 2 === n % 2), pool = gleich.length >= 2 ? gleich : mitNr;
+        const unten = pool.filter((x) => x.n <= n).sort((a, b) => b.n - a.n)[0], oben = pool.filter((x) => x.n >= n).sort((a, b) => a.n - b.n)[0];
+        if (unten && oben && unten.n !== oben.n) {
+          const f = (n - unten.n) / (oben.n - unten.n);
+          pos = { lat: unten.h.lat + (oben.h.lat - unten.h.lat) * f, lng: unten.h.lng + (oben.h.lng - unten.h.lng) * f };
+        } else { const x = unten || oben; pos = { lat: x.h.lat, lng: x.h.lng }; }
+        art = "Straße";
+      } else { pos = mittel(liste.map((x) => x.h)); art = "Straße"; }
+    }
+    if (!pos && nb && bezirke.has(`${h.einheit}|${nb}`)) { pos = mittel(bezirke.get(`${h.einheit}|${nb}`)); art = "Bezirk"; }
+    if (!pos) return;
+    const key = `${pos.lat.toFixed(5)},${pos.lng.toFixed(5)}`, c = belegt.get(key) || 0;
+    belegt.set(key, c + 1);
+    if (c) { const w = c * 1.2, r = 0.00004 * Math.ceil(c / 6); pos = { lat: pos.lat + r * Math.sin(w * 5), lng: pos.lng + r * 1.6 * Math.cos(w * 5) }; }
+    erg.set(h.id, { ...pos, art });
+  });
+  return erg;
+}
+
 /* ---------- Große Karte mit Schnellbearbeitung (nur App-Admin) ----------
    Vollbild-Karte mit ein-/ausblendbaren Bezirksgrenzen. Ein Klick auf einen Hydranten öffnet ein kleines Fenster, in dem
    Bezirk, Einheit, Nennweite, Lage und Position direkt geändert werden - ohne die Karte zu verlassen. Gespeichert wird
    wie im normalen Formular über saveHydrant() (Sync, Historie), die Kontrolle/Zustand des Hydranten bleibt unberührt. */
-let grossKarte = null, grossMarker = new Map(), grossMarkerLayer = null, grossBezirkLayer = null, grossPinMarker = null, grossBezirkTimer = null;
+let grossKarte = null, grossSchaetz = new Map(), grossMarker = new Map(), grossMarkerLayer = null, grossBezirkLayer = null, grossPinMarker = null, grossBezirkTimer = null;
 
 function renderKartegross() {
   if (!istAppAdmin()) return `<div class="empty-state">Nur für den App-Admin.</div>`;
@@ -1646,6 +1688,7 @@ function renderKartegross() {
       ${chip("gross-bezirke", state.grossBezirke, "Bezirksgrenzen")}
       ${chip("gross-nummern", state.grossNummern, "Bezirksnummern")}
       ${chip("gross-mehrfach", state.grossMehrfach, "Mehrere markieren")}
+      ${chip("gross-ohnepos", state.grossOhnePos, `Ohne Position (${state.hydranten.filter((h) => typeof h.lat !== "number" || typeof h.lng !== "number").length})`)}
       <select id="gross-einheit" class="bezirk-select" style="margin:0;max-width:200px;">
         <option value="alle">Alle Einheiten</option>
         ${einheiten.map((e) => `<option value="${esc(e)}" ${state.grossEinheit === e ? "selected" : ""}>${esc(e)}</option>`).join("")}
@@ -1655,12 +1698,18 @@ function renderKartegross() {
       <div id="gross-map"></div>
       <div id="gross-panel" class="gross-panel hidden"></div>
     </div>
-    <p class="map-note" style="margin:6px 2px 0;">© OpenStreetMap-Mitwirkende${state.grossBezirke ? " · Grenzen ungefähr, aus den Hydranten berechnet" : ""} · Hydranten ohne Position fehlen hier.</p>
+    <p class="map-note" style="margin:6px 2px 0;">© OpenStreetMap-Mitwirkende${state.grossBezirke ? " · Grenzen ungefähr, aus den Hydranten berechnet" : ""} · Gestrichelte Punkte = noch keine Position, Lage nur geschätzt nach Straße/Hausnummer.</p>
   `;
 }
 
+function grossOhnePosition(h) { return typeof h.lat !== "number" || typeof h.lng !== "number"; }
+
 function grossMarkerStil(h) {
   const nr = state.grossNummern;
+  if (grossOhnePosition(h)) { // geschätzte Lage: hell mit gestricheltem Rand, so klar von echten Positionen zu unterscheiden
+    const ausgewaehlt = state.grossAuswahl === h.id || state.grossSet.has(h.id);
+    return { radius: nr ? 11 : 8, color: ausgewaehlt ? "#111827" : "#6B7280", weight: ausgewaehlt ? 4 : 2, dashArray: ausgewaehlt ? null : "3 3", fillColor: "#FFFFFF", fillOpacity: 0.75 };
+  }
   const ausgewaehlt = state.grossAuswahl === h.id || state.grossSet.has(h.id);
   const mangel = hatMangelBeiOk(h);
   return {
@@ -1684,8 +1733,13 @@ function grossZeichneMarker() {
   if (!grossKarte) return;
   grossMarkerLayer.clearLayers();
   grossMarker = new Map();
-  grossHydrantenListe().forEach((h) => {
-    const m = L.circleMarker([h.lat, h.lng], grossMarkerStil(h)).addTo(grossMarkerLayer);
+  grossSchaetz = state.grossOhnePos ? schaetzePositionen(state.hydranten) : new Map();
+  const ohne = state.hydranten.filter((h) => grossOhnePosition(h) && grossSchaetz.has(h.id) && (state.grossEinheit === "alle" || h.einheit === state.grossEinheit));
+  const chipOhne = document.getElementById("gross-ohnepos");
+  if (chipOhne) chipOhne.textContent = `Ohne Position (${state.hydranten.filter(grossOhnePosition).length})`;
+  [...grossHydrantenListe(), ...ohne].forEach((h) => {
+    const sp = grossOhnePosition(h) ? grossSchaetz.get(h.id) : null;
+    const m = L.circleMarker(sp ? [sp.lat, sp.lng] : [h.lat, h.lng], grossMarkerStil(h)).addTo(grossMarkerLayer);
     grossMarkerBeschriften(m, h);
     m.on("click", (e) => { if (e && e.originalEvent) L.DomEvent.stopPropagation(e); if (state.grossMehrfach) grossToggle(h.id); else grossWaehle(h.id); });
     grossMarker.set(h.id, m);
@@ -1724,7 +1778,10 @@ function setupKartegross() {
   grossBezirkLayer = L.layerGroup().addTo(grossKarte);
   grossMarkerLayer = L.layerGroup().addTo(grossKarte);
   grossKarte.on("moveend zoomend", () => { const c = grossKarte.getCenter(); state.grossView = { lat: c.lat, lng: c.lng, zoom: grossKarte.getZoom() }; });
-  grossKarte.on("click", () => { if (!state.grossMehrfach) grossSchliesse(); });
+  grossKarte.on("click", (e) => {
+    if (grossPinMarker && e && e.latlng) { grossPinMarker.setLatLng(e.latlng); grossPinMarker.fire("dragend"); return; } // Position per Antippen setzen
+    if (!state.grossMehrfach) grossSchliesse();
+  });
   grossZeichneMarker();
   grossZeichneBezirke();
   if (!state.grossView && liste.length) grossKarte.fitBounds(L.latLngBounds(liste.map((h) => [h.lat, h.lng])), { padding: [24, 24], maxZoom: 16 });
@@ -1768,6 +1825,17 @@ function setupKartegross() {
     grossStilNeu([...vorher, ...state.grossSet, state.grossAuswahl]);
     grossPanelZeigen();
     if (state.grossMehrfach) showToast("Hydranten antippen, um sie zu markieren oder die Markierung zu entfernen.");
+  });
+  const opBtn = document.getElementById("gross-ohnepos");
+  if (opBtn) opBtn.addEventListener("click", () => {
+    state.grossOhnePos = !state.grossOhnePos;
+    opBtn.dataset.active = opBtn.ariaPressed = String(state.grossOhnePos);
+    if (!state.grossOhnePos) {
+      const wegIds = [...(state.grossAuswahl ? [state.grossAuswahl] : []), ...state.grossSet];
+      wegIds.forEach((id) => { const h = state.hydranten.find((x) => x.id === id); if (h && grossOhnePosition(h)) { state.grossSet.delete(id); if (state.grossAuswahl === id) state.grossAuswahl = null; } });
+    }
+    grossZeichneMarker();
+    grossPanelZeigen();
   });
   const einSel = document.getElementById("gross-einheit");
   if (einSel) einSel.addEventListener("change", () => {
@@ -1921,7 +1989,7 @@ function grossPanelZeigen() {
     <datalist id="gp-bezirke">${bezirke.map((b) => `<option value="${esc(b)}">`).join("")}</datalist>
     <datalist id="gp-nws">${nennweiten.map((n) => `<option value="${esc(n)}">`).join("")}</datalist>
     <div class="gross-anzahl" id="gp-anzahl">${grossAnzahlText(h.bezirk, h.einheit, 0)}</div>
-    <div class="gross-pos"><span id="gp-pos">${esc(h.lat.toFixed(6))}, ${esc(h.lng.toFixed(6))}</span><button type="button" id="gp-move" class="btn btn-outline" style="padding:6px 10px;">Position verschieben</button></div>
+    <div class="gross-pos"><span id="gp-pos">${grossOhnePosition(h) ? "Noch keine Position<br>(Punkt = geschätzte Lage)" : `${esc(h.lat.toFixed(6))}, ${esc(h.lng.toFixed(6))}`}</span><button type="button" id="gp-move" class="btn btn-outline" style="padding:6px 10px;">${grossOhnePosition(h) ? "Position setzen" : "Position verschieben"}</button></div>
     <div id="gp-fehler" class="error-text" style="min-height:0;"></div>
     <div class="gross-btns">
       <button type="button" id="gp-speichern" class="btn" style="flex:1;">Speichern</button>
@@ -1944,11 +2012,19 @@ function grossPanelZeigen() {
     render();
   });
   document.getElementById("gp-move").addEventListener("click", () => {
-    if (grossPinMarker) { grossKarte.removeLayer(grossPinMarker); grossPinMarker = null; neuePos = null; document.getElementById("gp-move").textContent = "Position verschieben"; document.getElementById("gp-pos").textContent = `${h.lat.toFixed(6)}, ${h.lng.toFixed(6)}`; return; }
-    grossPinMarker = L.marker([h.lat, h.lng], { draggable: true, zIndexOffset: 1000, icon: L.divIcon({ className: "gross-pin", iconSize: [26, 26], iconAnchor: [13, 13] }) }).addTo(grossKarte);
+    const ohnePos = grossOhnePosition(h);
+    if (grossPinMarker) {
+      grossKarte.removeLayer(grossPinMarker); grossPinMarker = null; neuePos = null;
+      document.getElementById("gp-move").textContent = ohnePos ? "Position setzen" : "Position verschieben";
+      document.getElementById("gp-pos").innerHTML = ohnePos ? "Noch keine Position<br>(Punkt = geschätzte Lage)" : `${h.lat.toFixed(6)}, ${h.lng.toFixed(6)}`;
+      return;
+    }
+    const sp = ohnePos ? grossSchaetz.get(h.id) : null, c = grossKarte.getCenter();
+    const startPos = ohnePos ? (sp ? [sp.lat, sp.lng] : [c.lat, c.lng]) : [h.lat, h.lng];
+    grossPinMarker = L.marker(startPos, { draggable: true, zIndexOffset: 1000, icon: L.divIcon({ className: "gross-pin", iconSize: [26, 26], iconAnchor: [13, 13] }) }).addTo(grossKarte);
     grossPinMarker.on("dragend", () => { const q = grossPinMarker.getLatLng(); neuePos = { lat: q.lat, lng: q.lng }; document.getElementById("gp-pos").textContent = `${q.lat.toFixed(6)}, ${q.lng.toFixed(6)} (neu)`; });
     document.getElementById("gp-move").textContent = "Verschieben abbrechen";
-    showToast("Den schwarzen Punkt an die richtige Stelle ziehen, dann Speichern.");
+    showToast("Den schwarzen Punkt ziehen oder die richtige Stelle auf der Karte antippen, dann Speichern.");
   });
   document.getElementById("gp-speichern").addEventListener("click", async () => {
     const alt = state.hydranten.find((x) => x.id === h.id);
@@ -1971,7 +2047,9 @@ function grossPanelZeigen() {
     await saveHydrant(neu);
     if (grossPinMarker) { grossKarte.removeLayer(grossPinMarker); grossPinMarker = null; }
     const m = grossMarker.get(h.id);
-    if (m) { m.setLatLng([neu.lat, neu.lng]); m.setStyle(grossMarkerStil(neu)); grossMarkerBeschriften(m, neu); }
+    if (grossOhnePosition(alt) && !grossOhnePosition(neu)) grossZeichneMarker(); // Position erfasst: ab jetzt normal, nicht mehr gestrichelt
+    else if (m && !grossOhnePosition(neu)) { m.setLatLng([neu.lat, neu.lng]); m.setStyle(grossMarkerStil(neu)); grossMarkerBeschriften(m, neu); }
+    else if (m) { m.setStyle(grossMarkerStil(neu)); grossMarkerBeschriften(m, neu); }
     showToast("Gespeichert");
     if (bezirkOderPosition && state.grossBezirke) { clearTimeout(grossBezirkTimer); grossBezirkTimer = setTimeout(grossZeichneBezirke, 50); }
     if (state.grossEinheit !== "alle" && neu.einheit !== state.grossEinheit) grossSchliesse();
