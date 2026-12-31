@@ -1728,7 +1728,20 @@ function setupKartegross() {
   grossZeichneMarker();
   grossZeichneBezirke();
   if (!state.grossView && liste.length) grossKarte.fitBounds(L.latLngBounds(liste.map((h) => [h.lat, h.lng])), { padding: [24, 24], maxZoom: 16 });
-  setTimeout(() => { if (grossKarte) grossKarte.invalidateSize(); }, 80);
+  // Kartenhöhe an den tatsächlich freien Platz anpassen: bis knapp über die untere Navigationsleiste (und den Hinweis darunter)
+  const passeHoeheAn = () => {
+    const c = document.getElementById("gross-map"), nav = document.getElementById("bottom-nav");
+    if (!c || !grossKarte) return;
+    const oben = c.getBoundingClientRect().top, navOben = nav ? nav.getBoundingClientRect().top : window.innerHeight;
+    const hinweis = c.parentElement && c.parentElement.nextElementSibling ? c.parentElement.nextElementSibling.offsetHeight + 12 : 30;
+    c.style.height = Math.max(240, Math.floor(navOben - oben - hinweis - 10)) + "px";
+    grossKarte.invalidateSize();
+  };
+  passeHoeheAn();
+  setTimeout(passeHoeheAn, 120);
+  window.removeEventListener("resize", setupKartegross._resize);
+  setupKartegross._resize = () => { if (state.tab === "kartegross") passeHoeheAn(); };
+  window.addEventListener("resize", setupKartegross._resize);
 
   const zurueck = document.getElementById("btn-gross-back");
   if (zurueck) zurueck.addEventListener("click", () => navZurueck());
